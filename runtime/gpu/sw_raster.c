@@ -510,9 +510,8 @@ void pica_draw_triangles(const PicaVertex* v, unsigned count) {
             u8* t0 = pica_ptr(r[0x85] << 3);
             unsigned nz = 0, nz2 = 0;
             for (u32 k = 0; k < 256 * 512 * 4; k++) nz += t0[k] != 0;
-            u8* rt = g_mem + 0x1F0EA600u;
-            for (u32 k = 0; k < 240 * 400 * 4; k++) nz2 += rt[k] != 0;
-            msr_log("raster:   tex0 nonzero bytes %u, 1F0EA600 nonzero bytes %u", nz, nz2);
+            (void)nz2;   // MSR-nx also counted a Samus Returns render target here (0x1F0EA600)
+            msr_log("raster:   tex0 nonzero bytes %u", nz);
         }
         if (g_st_frag == f0) msr_log("raster:   v0 %g %g %g %g  v1 %g %g %g %g cull %u", v[0].pos.x, v[0].pos.y, v[0].pos.z, v[0].pos.w,
                                      v[1].pos.x, v[1].pos.y, v[1].pos.z, v[1].pos.w, r[0x40] & 3);
@@ -671,7 +670,7 @@ void pica_debug_dump_target(u32 v, const char* tag) {
 
 void pica_texture_copy(u32 in_v, u32 out_v, u32 size, u32 in_gap, u32 out_gap, u32 flags) {
     (void)flags;
-    if (msr_draw_this_frame && in_v == 0x1F08CA00u) pica_debug_dump_target(in_v, "copy");
+    // (MSR-nx dumped one Samus Returns copy source here, 0x1F08CA00)
     u32 iw = (in_gap & 0xFFFF) * 16, ig = (in_gap >> 16) * 16;
     u32 ow = (out_gap & 0xFFFF) * 16, og = (out_gap >> 16) * 16;
     if (!in_v || !out_v) return;
