@@ -1,0 +1,27 @@
+# albw-nx progress log
+
+Newest first.
+
+## 2026-11-24: kickoff
+
+- Dump: decrypted USA cartridge, `Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).3ds`,
+  NoCrypto, title 00040000000EC300, product CTR-P-BZLE, SHA-1 37b52eb539efd8947f8df9b6bb084315997f6d49
+  (not checked against a dump database).
+- Extracted with tools/extract_3ds.py: code.bin sha256 f1fb7b5a601c89b8f7bd35b05c0ec5399e67af59ddd67ae0d36d91575ff7778f
+  (6,455,296 bytes), exheader.bin sha256 3526c9d1f0f04f3318d77a9d7febf647267640b35a691f390b60c8abb49e229f,
+  romfs.bin sha256 ac92ce8a82ca674cdab830859a21eaf3fa235c86702bb8327bd372073038b0f4 (704,647,168 bytes).
+- Layout: text 0x00100000 (5,841,180 bytes), rodata 0x00693000 (439,800), data 0x006FF000
+  (166,384), bss 555,588, stack 0x40000, main thread priority 0x30 per exheader. Title name in
+  the exheader: CTRJack. RomFS: 1,342 files, 666 MB, no CRO modules (one executable, like
+  Samus Returns).
+- Services in the exheader: APT:U, ac:u, boss:U, cam:u, cecd:u, cfg:u, dlp:FKCL, dlp:SRVR,
+  dsp::DSP, frd:u, fs:USER, gsp::Gpu, hid:USER, http:C, mic:u, ndm:u, news:u, nwm::UDS, ptm:u,
+  soc:U, ssl:C, y2r:u, ldr:ro, ir:USER (plus debug ports).
+- Function discovery (tools/gen/discover.py, new, our own): 21,139 functions (36 Thumb),
+  1,179,968 instructions, 412 jump tables, 210 svc sites, 1,603 register jumps (almost all
+  `bx ip` veneers and tail calls, resolved at run time through the function table).
+  Running msr2ds's analyzer in the cloud was refused, so discovery is ours from the start.
+- Kernel calls used by the game: 01 03 08 0A 0B 14 17 18 19 1E 1F 20 21 22 23 24 28 2D 32 35 37
+  38 3A 3C. All are implemented in the MSR-nx runtime.
+- Cleared from the MSR-nx copy: frame-rate patches (generate.py), Samus Returns' title ID (APT),
+  user name (cfg), SD folder (now sdmc:/switch/albw-nx), NRO name, pixel-based screen checks.
