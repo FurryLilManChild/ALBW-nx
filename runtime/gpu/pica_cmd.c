@@ -411,6 +411,34 @@ static void fs_values(u32* v) {
     v[FS_NREGS] = (r[0x6D] & 1) ? 0 : 1;   // w-buffer
 }
 
+// The same records as pica_vs_dump / pica_fs_dump, built in memory (malloc'd; the caller frees),
+// so the Switch renderer can hand the SD card write to another thread.
+u8* pica_vs_record(u64 h, u32* size) {
+    const u32* r = g_pica.reg;
+    u32 n = (13 + 4096 + 128) * 4;
+    u8* b = (u8*)malloc(n);
+    if (!b) return 0;
+    u32 hdr[13] = {0x31535650u /* "PVS1" */, (u32)h, (u32)(h >> 32), r[0x2BA] & 0xFFFF, r[0x2BD], r[0x4F] & 7};
+    for (int k = 0; k < 7; k++) hdr[6 + k] = r[0x50 + k];
+    memcpy(b, hdr, 13 * 4);
+    memcpy(b + 13 * 4, g_pica.vs.program, 4096 * 4);
+    memcpy(b + (13 + 4096) * 4, g_pica.vs.swizzle, 128 * 4);
+    *size = n;
+    return b;
+}
+u8* pica_fs_record(u64 h, u32* size) {
+    u32 v[FS_NREGS + 1];
+    fs_values(v);
+    u32 n = (4 + 2 * FS_NREGS + 1) * 4;
+    u32* b = (u32*)malloc(n);
+    if (!b) return 0;
+    b[0] = 0x31534650u; b[1] = (u32)h; b[2] = (u32)(h >> 32); b[3] = FS_NREGS;
+    for (u32 k = 0; k < FS_NREGS; k++) { b[4 + 2 * k] = k_fs_regs[k][0]; b[5 + 2 * k] = v[k]; }
+    b[4 + 2 * FS_NREGS] = v[FS_NREGS];
+    *size = n;
+    return (u8*)b;
+}
+
 void pica_fs_dump(u64 h, const char* path) {
     u32 v[FS_NREGS + 1];
     fs_values(v);

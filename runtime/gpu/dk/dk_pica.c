@@ -56,6 +56,8 @@ static unsigned g_draws_since_flush;
 // ---- memory -------------------------------------------------------------------------------------
 
 static void flush(int wait);
+static u64 g_qlock_wait_max_ns;   // switch-test5: the longest wait for the queue lock in flush() per report
+u64 dkr_qlock_stat(void) { u64 v = g_qlock_wait_max_ns; g_qlock_wait_max_ns = 0; return v; }
 static const DkShader* vs_select(void);
 static const DkShader* fs_select(int* ez);
 
@@ -820,7 +822,12 @@ static void cmd_out_of_memory(void* user, DkCmdBuf cmd, size_t need) { (void)use
 
 static void flush(int wait) {
     ts_mark(TS_NONE);   // the end of the list's last segment
+    u64 lk0 = armTicksToNs(armGetSystemTick());
     mutexLock(g_qlock);
+    {
+        u64 lw = armTicksToNs(armGetSystemTick()) - lk0;
+        if (lw > g_qlock_wait_max_ns) g_qlock_wait_max_ns = lw;
+    }
     dkQueueSubmitCommands(g_q, dkCmdBufFinishList(g_cmd));
     dkQueueSignalFence(g_q, &g_last_fence, false);
     dkQueueFlush(g_q);
@@ -1446,7 +1453,35 @@ static int dk_gx(int op, const u32* d) {
 
 // A picture was latched for display: everything queued so far goes to the GPU, so the screen output
 // (on the main thread, the same queue) sees it.
-static void dk_latch(int screen) { (void)screen; flush(0); }
+// switch-test5 frame pacing (port menu, on by default): the game's work could pile up far ahead of
+// the GPU (the overworld put about 5 pictures a second on screen while the game made 43, each
+// present waiting behind the queue). With pacing on, each latch waits for the GPU to finish the
+// work submitted PACE_DEPTH latches ago, so the game stays a few pictures ahead at most.
+#define PACE_DEPTH 3
+static volatile int g_pacing;
+static DkFence g_pace_fence[PACE_DEPTH + 1];
+static u8 g_pace_valid[PACE_DEPTH + 1];
+static u32 g_pace_n;
+static u64 g_pace_wait_ns, g_pace_wait_max_ns;
+void dkr_set_pacing(int on) { g_pacing = on; }
+void dkr_pace_stats(u64* total_ns, u64* max_ns) { *total_ns = g_pace_wait_ns; *max_ns = g_pace_wait_max_ns; g_pace_wait_ns = g_pace_wait_max_ns = 0; }
+static void dk_latch(int screen) {
+    (void)screen;
+    flush(0);
+    u32 i = g_pace_n % (PACE_DEPTH + 1);
+    g_pace_fence[i] = g_last_fence;
+    g_pace_valid[i] = 1;
+    g_pace_n++;
+    if (!g_pacing) return;
+    u32 old = (g_pace_n + 0) % (PACE_DEPTH + 1);   // the oldest of the ring: PACE_DEPTH latches back
+    if (!g_pace_valid[old]) return;
+    u64 t0 = armTicksToNs(armGetSystemTick());
+    dkFenceWait(&g_pace_fence[old], -1);
+    u64 dt = armTicksToNs(armGetSystemTick()) - t0;
+    g_pace_valid[old] = 0;
+    g_pace_wait_ns += dt;
+    if (dt > g_pace_wait_max_ns) g_pace_wait_max_ns = dt;
+}
 
 // The screens, converted on the GPU from its VRAM into out (top 400x240 then bottom 320x240, RGBA8,
 // rows bottom to top as the swapchain wants). Recorded into the caller's command buffer; returns
@@ -1492,6 +1527,7 @@ static char g_new_path[256], g_fs_new_path[256];
 static unsigned g_vs_hits, g_vs_misses;
 static const DkShader* rt_find(u64 key);
 static int compile_request(u64 key, int vert, int ez);
+static void defer_record(const char* path, int vert, u64 key);
 static void fs_compile_poll(void);
 static volatile unsigned g_jobs_live;
 static unsigned g_rt_version;
@@ -1571,7 +1607,7 @@ static const DkShader* vs_select(void) {
     if (first_miss(key)) {
         msr_receipt("gpu: vertex shader %016llX is not in the pack; compiling it on the Switch, the interpreter meanwhile (saved to vs_new.bin)",
                     (unsigned long long)key);
-        pica_vs_dump(key, g_new_path);
+        defer_record(g_new_path, 1, key);
     }
     if (compile_request(key, 1, 0)) { last = 0; return &g_vsh; }   // asks again next draw until it is ready
     return last = &g_vsh;
@@ -1621,7 +1657,7 @@ static const DkShader* fs_select(int* ez) {
     if (first_miss(base)) {
         msr_receipt("gpu: fragment shader %016llX is not in the pack; compiling it on the Switch (saved to fs_new.bin)",
                     (unsigned long long)base);
-        pica_fs_dump(base, g_fs_new_path);
+        defer_record(g_fs_new_path, 0, base);
     }
     // switch-test3: draws that waited out a compile froze the prologue for most of a second each
     // time. Now the draw runs on the general shader while the specialized one compiles (looks may be
@@ -1633,6 +1669,8 @@ static const DkShader* fs_select(int* ez) {
 }
 
 void dkr_fs_stats(unsigned* hits, unsigned* misses, unsigned* waits) { *hits = g_fs_hits; *misses = g_fs_misses; *waits = g_fs_waits; g_fs_hits = g_fs_misses = g_fs_waits = 0; }
+static u64 g_queue_ms_max, g_queue_ms_sum, g_queue_n;   // compile request to ready, per report
+void dkr_queue_stats(u64* max_ms, u64* avg_ms) { *max_ms = g_queue_ms_max; *avg_ms = g_queue_n ? g_queue_ms_sum / g_queue_n : 0; g_queue_ms_max = g_queue_ms_sum = g_queue_n = 0; }
 unsigned dkr_ez_stats(void) { unsigned n = g_ez_draws; g_ez_draws = 0; return n; }
 
 // ---- shaders compiled on the Switch -------------------------------------------------------------
@@ -1654,7 +1692,13 @@ static u32 g_rt_n, g_rt_pos;
 static DkMemBlock g_rt_code;
 static char g_cache_dir[256];
 enum { JOB_FREE, JOB_QUEUED, JOB_RUNNING, JOB_DONE, JOB_FAILED };
-typedef struct { int state, vert; u64 key; char* glsl; u8* dksh; u32 size; u32 ms; } Job;
+typedef struct { int state, vert; u64 key; char* glsl; u8* dksh; u32 size; u32 ms; u32 hits; u64 t_req; } Job;
+// switch-test5: the records of missing configurations (vs_new.bin / fs_new.bin) are written to the
+// SD card by the compile thread, not the graphics thread.
+typedef struct { const char* path; u8* data; u32 size; } PendingWrite;
+#define MAX_WRITES 128
+static PendingWrite g_writes[MAX_WRITES];
+static unsigned g_nwrites;
 static Job g_jobs[MAX_JOBS];
 static Mutex g_jmutex;
 static CondVar g_jcond;
@@ -1686,7 +1730,7 @@ static int rt_install(u64 key, const u8* dksh, u32 size) {
 // pica_fsh.glsl for the current configuration: fsgen.py's specialize(), line for line.
 static char* fs_source_from(const u32* regs, const u32* vals, unsigned n, u32 wbuf, int ez) {
     size_t src_len = strlen(pica_fsh_glsl);
-    char* out = (char*)malloc(src_len + 64 * 64 + 256);
+    char* out = (char*)malloc(src_len + 64 * 64 + 1024);
     if (!out) return 0;
     char* o = out;
     o += sprintf(o, "// Specialized on the Switch from pica_fsh.glsl (dk_pica.c, fs_source).\n");
@@ -1709,8 +1753,27 @@ static char* fs_source_from(const u32* regs, const u32* vals, unsigned n, u32 wb
         } else if (strstr(line, "MSR-WBUFFER")) {
             o += sprintf(o, "bool wbuffer() { return %s; }\n", wbuf ? "true" : "false");
         } else {
-            memcpy(o, p - len - (e ? 1 : 0), len);
-            o += len;
+            // switch-test5: a literal reg(0xNNNu) becomes the configuration's constant (or dreg() for
+            // a register outside the key), so uam does not inline the whole reg() chain there.
+            // Same shader, shorter compile (measured on a PC with uam: about 20 to 45 percent).
+            const char* q = p - len - (e ? 1 : 0);
+            const char* qe = q + len;
+            while (q < qe) {
+                int ident_before = q > p - len - (e ? 1 : 0) && ((q[-1] >= 'a' && q[-1] <= 'z') || (q[-1] >= 'A' && q[-1] <= 'Z') || (q[-1] >= '0' && q[-1] <= '9') || q[-1] == '_');
+                if (!ident_before && qe - q > 7 && !memcmp(q, "reg(0x", 6)) {
+                    char* endp;
+                    unsigned long id = strtoul(q + 6, &endp, 16);
+                    if (endp < qe - 1 && endp[0] == 'u' && endp[1] == ')') {
+                        unsigned k;
+                        for (k = 0; k < n && regs[k] != id; k++) {}
+                        if (k < n) o += sprintf(o, "(0x%Xu)", (unsigned)vals[k]);
+                        else o += sprintf(o, "dreg(0x%Xu)", (unsigned)id);
+                        q = endp + 2;
+                        continue;
+                    }
+                }
+                *o++ = *q++;
+            }
             *o++ = '\n';
         }
     }
@@ -1724,16 +1787,48 @@ static char* fs_source(int ez) {
     return fs_source_from(regs, vals, n, wbuf, ez);
 }
 
+// Writes the pending records (taken under the lock, written outside it).
+static void drain_writes(void) {
+    PendingWrite w[MAX_WRITES];
+    mutexLock(&g_jmutex);
+    unsigned n = g_nwrites;
+    memcpy(w, g_writes, n * sizeof *w);
+    g_nwrites = 0;
+    mutexUnlock(&g_jmutex);
+    for (unsigned k = 0; k < n; k++) {
+        FILE* f = fopen(w[k].path, "ab");
+        if (f) { fwrite(w[k].data, 1, w[k].size, f); fclose(f); }
+        free(w[k].data);
+    }
+}
+
+static void defer_record(const char* path, int vert, u64 key) {
+    u8* pica_vs_record(u64 h, u32* size);
+    u8* pica_fs_record(u64 h, u32* size);
+    u32 size = 0;
+    u8* data = vert ? pica_vs_record(key, &size) : pica_fs_record(key, &size);
+    if (!data) return;
+    mutexLock(&g_jmutex);
+    if (g_nwrites < MAX_WRITES) { g_writes[g_nwrites].path = path; g_writes[g_nwrites].data = data; g_writes[g_nwrites].size = size; g_nwrites++; data = 0; }
+    condvarWakeOne(&g_jcond);
+    mutexUnlock(&g_jmutex);
+    free(data);
+}
+
 static void compile_thread(void* arg) {
     (void)arg;
     for (;;) {
+        drain_writes();
         mutexLock(&g_jmutex);
         Job* j = 0;
         for (;;) {
-            for (int k = 0; k < MAX_JOBS && !j; k++) if (g_jobs[k].state == JOB_QUEUED) j = &g_jobs[k];
-            if (j) break;
+            // the configuration the most draws are asking for goes first
+            for (int k = 0; k < MAX_JOBS; k++)
+                if (g_jobs[k].state == JOB_QUEUED && (!j || g_jobs[k].hits > j->hits)) j = &g_jobs[k];
+            if (j || g_nwrites) break;
             condvarWait(&g_jcond, &g_jmutex);
         }
+        if (!j) { mutexUnlock(&g_jmutex); continue; }
         j->state = JOB_RUNNING;
         mutexUnlock(&g_jmutex);
         u64 t0 = armGetSystemTick();
@@ -1771,7 +1866,7 @@ static void compile_thread(void* arg) {
 
 // Finished compiles become usable shaders (on the drawing thread, which owns the code memory).
 static void fs_compile_poll(void) {
-    mutexLock(&g_jmutex);
+    if (!mutexTryLock(&g_jmutex)) return;   // the compile thread has it for a moment: next draw
     for (int k = 0; k < MAX_JOBS; k++) {
         Job* j = &g_jobs[k];
         if (j->state == JOB_DONE) {
@@ -1781,6 +1876,12 @@ static void fs_compile_poll(void) {
             } else {
                 g_compiled++;
                 g_compile_ms += j->ms;
+                {
+                    u64 qms = armTicksToNs(armGetSystemTick() - j->t_req) / 1000000;
+                    if (qms > g_queue_ms_max) g_queue_ms_max = qms;
+                    g_queue_ms_sum += qms;
+                    g_queue_n++;
+                }
                 if (j->ms > g_compile_max_ms) g_compile_max_ms = j->ms;
                 msr_receipt("gpu: %s shader %016llX compiled on the Switch in %u ms", j->vert ? "vertex" : "fragment", (unsigned long long)j->key, j->ms);
             }
@@ -1807,7 +1908,7 @@ static int compile_request(u64 key, int vert, int ez) {
     Job* free_j = 0;
     for (int k = 0; k < MAX_JOBS; k++) {
         Job* j = &g_jobs[k];
-        if (j->state != JOB_FREE && j->key == key) { mutexUnlock(&g_jmutex); return 1; }
+        if (j->state != JOB_FREE && j->key == key) { j->hits++; mutexUnlock(&g_jmutex); return 1; }
         if (j->state == JOB_FREE && !free_j) free_j = j;
     }
     if (!free_j) { mutexUnlock(&g_jmutex); return 1; }   // queue full: wait a frame and ask again
@@ -1832,6 +1933,8 @@ static int compile_request(u64 key, int vert, int ez) {
     free_j->vert = vert;
     free_j->key = key;
     free_j->glsl = src;
+    free_j->hits = 1;
+    free_j->t_req = armGetSystemTick();
     free_j->state = JOB_QUEUED;
     g_jobs_live++;
     condvarWakeOne(&g_jcond);
@@ -1871,11 +1974,11 @@ void dkr_compiler_init(const char* cache_dir) {
     }
     mutexInit(&g_jmutex);
     condvarInit(&g_jcond);
-    Result rc = threadCreate(&g_cthread, compile_thread, 0, 0, 4u << 20, 0x2C, 2);
+    Result rc = threadCreate(&g_cthread, compile_thread, 0, 0, 4u << 20, 0x3B, 2);   // switch-test5: below present (0x2C), audio (0x2A) and the graphics thread (0x2C); 0x3B is the lowest homebrew may use
     if (R_SUCCEEDED(rc)) rc = threadStart(&g_cthread);
     g_compiler_on = R_SUCCEEDED(rc);
-    msr_receipt("gpu: %u compiled shaders loaded from %s; compiling on the Switch %s",
-                g_cache_loaded, cache_dir, g_compiler_on ? "is on" : "could not start");
+    msr_receipt("gpu: %u compiled shaders loaded from %s; compiling on the Switch %s (thread priority 0x3B, core 2, result %08X)",
+                g_cache_loaded, cache_dir, g_compiler_on ? "is on" : "could not start", rc);
 }
 
 void dkr_compile_stats(unsigned* compiled, unsigned* avg_ms, unsigned* max_ms, unsigned* pending) {
@@ -1984,6 +2087,7 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     msr_receipt("gpu: deko3d PICA renderer ready (shaders %u + %u bytes)", (unsigned)pica_vsh_dksh_size, (unsigned)pica_fsh_dksh_size);
 }
 
+static unsigned g_st_gen[2][2][2], g_st_gen_max[2][2], g_st_gen_logged;
 // ---- self-test: the general fragment shader against the pack's, on this GPU ----------------------
 // Each fragment configuration the pack was made from (records as in fs_new.bin, built into msr.nro)
 // is drawn over a 64x64 target with the same inputs: with the pack's shader for it and with the
@@ -2153,6 +2257,25 @@ void dkr_selftest(const u8* rec, size_t size, const char* png_path) {
             }
         tested++;
         if (nd[1]) diff_new++;
+        {   // switch-test5: how the general shader differs (lit or not, alpha test on or off, by how much)
+            u32 lit = 0, at = 0;
+            for (u32 k = 0; k < h[3]; k++) {
+                u32 rv[2];
+                memcpy(rv, pairs + 8 * k, 8);
+                if (rv[0] == 0x8F) lit = rv[1] & 1;
+                if (rv[0] == 0x104) at = rv[1] & 1;
+            }
+            g_st_gen[lit][at][0]++;
+            if (nd[1]) {
+                g_st_gen[lit][at][1]++;
+                if (md[1] > g_st_gen_max[lit][at]) g_st_gen_max[lit][at] = md[1];
+                if (g_st_gen_logged < 8) {
+                    g_st_gen_logged++;
+                    msr_receipt("fs self-test: general one on %016llX (%s, alpha test %s): %u of %u pixels differ, most %u",
+                                (unsigned long long)key, lit ? "lit" : "unlit", at ? "on" : "off", nd[1], S * S, md[1]);
+                }
+            }
+        }
         if (compiled) {
             if (nd[2]) diff_old++;
             msr_receipt("fs self-test: %016llX compiled on the Switch in %u ms: differs from the pack's at %u of %u pixels (most %u)",
@@ -2170,6 +2293,11 @@ void dkr_selftest(const u8* rec, size_t size, const char* png_path) {
     }
     msr_receipt("fs self-test: %u configurations drawn with the pack's shader and the general one: the general one differs in %u; %u compiled on the Switch, %u of them differ",
                 tested, diff_new, n_comp, diff_old);
+    for (int l = 0; l < 2; l++)
+        for (int a = 0; a < 2; a++)
+            if (g_st_gen[l][a][0])
+                msr_receipt("fs self-test: general one, %s with alpha test %s: differs in %u of %u (most %u)", l ? "lit" : "unlit", a ? "on" : "off",
+                            g_st_gen[l][a][1], g_st_gen[l][a][0], g_st_gen_max[l][a]);
     if (tested && png_path) {
         msr_write_png(png_path, worst, S * NI, S);
         msr_receipt("fs self-test: %016llX pictured in %s (pack's, general, compiled on the Switch)", (unsigned long long)worst_key, png_path);

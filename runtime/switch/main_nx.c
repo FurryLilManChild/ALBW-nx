@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test4"
+#define MSR_VERSION "0.0.1 test5"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -56,6 +56,16 @@ static Cpu* g_main_cpu;
 void msr_thread_to_core(int core) {
     Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
     if (R_FAILED(rc)) msr_receipt("core: could not move a thread to core %d (%08X)", core, rc);
+}
+// switch-test5: thread priorities. libnx pthreads start at 0x3B (the lowest homebrew may use, and the
+// only level the kernel time-slices); the shader compiler's 0x2C locked the screen and sound threads
+// out for each 0.8 s compile. Now: audio 0x2A, present (main) and the graphics thread 0x2C, the
+// compiler 0x3B. Lower numbers run first.
+void msr_thread_prio(int prio, const char* who) {
+    Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, prio);
+    s32 now = -1;
+    svcGetThreadPriority(&now, CUR_THREAD_HANDLE);
+    msr_receipt("thread: %s at priority 0x%X%s", who, (unsigned)now, R_FAILED(rc) ? " (could not change it)" : "");
 }
 
 static void* game_main(void* arg) {
@@ -319,6 +329,8 @@ static int g_out_shot;
 static char g_out_shot_tag[48];
 static char g_run_dir[128];
 static DkMemBlock g_out_mem;   // top-screen pictures shown from the scaler's picture, and not
+static u64 g_present_acquire_ns, g_present_fence_ns;   // switch-test5: present() split per report
+static u64 g_audio_gap_max_ns;
 static void present(void) {
     if (g_gpu_render) dkr_frame_end();
     // only convert the screens when the game showed a new picture on one of them; the menu (open,
@@ -343,9 +355,11 @@ static void present(void) {
     }
     if (fresh && !done0) convert_screen(0, g_upload, 1);
     if (fresh && !done1) convert_screen(1, g_upload + 400 * 240, 1);
+    u64 pa0 = armTicksToNs(armGetSystemTick());
     mutexLock(&g_qlock);
     int slot = dkQueueAcquireImage(g_queue, g_swap);
     mutexUnlock(&g_qlock);
+    g_present_acquire_ns += armTicksToNs(armGetSystemTick()) - pa0;
     DkImageView fbv, sv[2];
     dkImageViewDefaults(&fbv, &g_fb[slot]);
     dkCmdBufBindRenderTarget(g_cmd, &fbv, NULL);
@@ -513,7 +527,9 @@ static void present(void) {
     dkQueuePresentImage(g_queue, g_swap, slot);
     dkQueueFlush(g_queue);
     mutexUnlock(&g_qlock);
+    u64 pf0 = armTicksToNs(armGetSystemTick());
     dkFenceWait(&done, -1);
+    g_present_fence_ns += armTicksToNs(armGetSystemTick()) - pf0;
     dkCmdBufClear(g_cmd);
     if (g_out_shot == 2) {   // rows bottom to top there (the output is shown upside down)
         g_out_shot = 0;
@@ -545,9 +561,11 @@ static void present(void) {
 static AudioOutBuffer g_abuf[3];
 static s16* g_adata[3];
 
+// g_audio_gap_max_ns (above present): the longest time between two audio buffer refills per report
 static void* audio_thread(void* arg) {
     (void)arg;
     msr_thread_to_core(2);
+    msr_thread_prio(0x2A, "audio");
     u32 size = (AUD_SAMPLES * 4 + 0xFFF) & ~0xFFFu;
     for (int k = 0; k < 3; k++) {
         g_adata[k] = (s16*)memalign(0x1000, size);
@@ -563,6 +581,12 @@ static void* audio_thread(void* arg) {
         AudioOutBuffer* done = 0;
         u32 n = 0;
         audoutWaitPlayFinish(&done, &n, UINT64_MAX);
+        {
+            static u64 last;
+            u64 now = armTicksToNs(armGetSystemTick());
+            if (last && now - last > g_audio_gap_max_ns) g_audio_gap_max_ns = now - last;
+            last = now;
+        }
         if (!done) continue;
         // stretched to the game's speed (no crackle in slowdowns), then resampled to 48 kHz
         stretch_fill((s16*)done->buffer, AUD_SAMPLES, 48000.0, msr_audio_ring, RING, msr_audio_write);
@@ -835,6 +859,7 @@ int main(int argc, char** argv) {
     void dkr_force_general(int vs, int fs);
     if (g_gpu_render) dkr_force_general(0, 0);   // the shader pack, with the general shaders only for misses
     msr_thread_to_core(2);
+    msr_thread_prio(0x2C, "screens and input (main)");
     unsigned long long next_pump = 0;
     while (appletMainLoop()) {
         input_poll();
@@ -869,6 +894,19 @@ int main(int argc, char** argv) {
                 unsigned gd, gv, go;
                 dkr_gpu_times(&gd, &gv, &go);
                 msr_receipt("  GPU time: draws %u ms, VRAM work %u ms, elsewhere or idle %u ms", gd, gv, go);
+                {   // switch-test5: where waits went
+                    u64 dkr_qlock_stat(void);
+                    void dkr_pace_stats(u64* total_ns, u64* max_ns);
+                    void dkr_queue_stats(u64* max_ms, u64* avg_ms);
+                    u64 ql = dkr_qlock_stat(), pt, pm, qm, qa;
+                    dkr_pace_stats(&pt, &pm);
+                    dkr_queue_stats(&qm, &qa);
+                    msr_receipt("  waits: present acquire %llu ms, present GPU wait %llu ms; graphics thread longest queue-lock wait %llu ms; pacing waited %llu ms (longest %llu ms); audio longest gap %llu ms; compile request to ready %llu ms on average, longest %llu ms",
+                                (unsigned long long)(g_present_acquire_ns / 1000000), (unsigned long long)(g_present_fence_ns / 1000000),
+                                (unsigned long long)(ql / 1000000), (unsigned long long)(pt / 1000000), (unsigned long long)(pm / 1000000),
+                                (unsigned long long)(g_audio_gap_max_ns / 1000000), (unsigned long long)qa, (unsigned long long)qm);
+                    g_present_acquire_ns = g_present_fence_ns = g_audio_gap_max_ns = 0;
+                }
                 extern unsigned eye_runs[2], eye_total[2];
                 static unsigned er0, er1, et0, et1;
                 msr_receipt("  eyes: left %u draws run of %u, right %u run of %u (the frame plan skips the rest)", eye_runs[0] - er0, eye_total[0] - et0,

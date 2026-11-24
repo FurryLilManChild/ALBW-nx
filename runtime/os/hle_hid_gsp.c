@@ -346,6 +346,7 @@ static void* gx_worker(void* arg) {
     t_worker = 1;
 #ifdef __SWITCH__
     { extern void msr_thread_to_core(int core); msr_thread_to_core(1); }
+    { extern void msr_thread_prio(int prio, const char* who); msr_thread_prio(0x2C, "graphics thread"); }
 #endif
     for (;;) {
         pthread_mutex_lock(&g_job_mu);
