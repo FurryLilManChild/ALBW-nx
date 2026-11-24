@@ -117,7 +117,11 @@ def main():
         new = 0
         for v, why in cands.items():
             t, thumb = v & ~1, bool(v & 1)
-            trusted = why in ('literal', 'vtable')
+            # Every pointer from code literals, vtables and lone rodata/data words is trusted now
+            # (ALBW's destructor 0x297A7C sits alone in rodata, right after a literal pool, and
+            # tail-branches into another destructor's body). A stray constant that walks as code
+            # only adds an unused or duplicate function, while a missed real one stops the game.
+            trusted = True
             if not (entry <= t < text_end) or t in prog.entries or (t in cov and not trusted):
                 continue
             if not thumb and v & 3:

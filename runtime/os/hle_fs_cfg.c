@@ -32,11 +32,31 @@
 
 extern char msr_extract_dir[512];
 char msr_save_dir[512];   // host folder that holds the save data archive
+// Writable archives the runtime keeps in host folders: save data (4) in msr_save_dir, the extra
+// data archives (6 ExtSaveData, 7 SharedExtSaveData, which ALBW opens at boot) beside it in
+// extdata_6 and extdata_7. g_root is the folder of the archive the current request names.
+static char g_root[600];
+static int g_root_extdata;
+static int select_archive(u32 id) {
+    if (id == 0x4u) { snprintf(g_root, sizeof g_root, "%s", msr_save_dir); g_root_extdata = 0; return 1; }
+    if (id == 0x6u || id == 0x7u) {
+        // beside the save folder (its parent may not exist yet, so no "..")
+        snprintf(g_root, sizeof g_root, "%s", msr_save_dir);
+        char* slash = strrchr(g_root, '/');
+        if (slash) *slash = 0; else g_root[0] = '.', g_root[1] = 0;
+        size_t len = strlen(g_root);
+        snprintf(g_root + len, sizeof g_root - len, "/extdata_%X", id);
+        g_root_extdata = 1;
+        return 1;
+    }
+    return 0;
+}
 
 typedef struct {
     FILE* fp;
     u64 base, size;
     int writable;
+    int refs;   // file sessions on it (OpenLinkFile adds one)
 } HostFile;
 
 #define MAX_FILES 64
@@ -78,6 +98,7 @@ static int add_file(FILE* fp, u64 base, int writable) {
             g_files[k].base = base;
             g_files[k].size = size_of(fp) - base;
             g_files[k].writable = writable;
+            g_files[k].refs = 1;
             return k;
         }
     fclose(fp);
@@ -97,6 +118,10 @@ static int read_path(u32 type, u32 ptr, u32 size, char* out, int n) {
     int j = 0;
     out[0] = 0;
     if (type == 1) return 1;                       // empty: the archive root
+    if (type == 2) {                               // binary: kept as hex (names a file uniquely)
+        for (u32 k = 0; k < size && j < n - 3; k++) j += snprintf(out + j, n - j, "%02X", rd8(ptr + k));
+        return 1;
+    }
     if (type != 3 && type != 4) return 0;
     for (u32 k = 0; k < size && j < n - 1; k += type == 4 ? 2 : 1) {
         u32 ch = type == 4 ? rd16(ptr + k) : rd8(ptr + k);
@@ -110,14 +135,16 @@ static int read_path(u32 type, u32 ptr, u32 size, char* out, int n) {
 }
 
 static void host_path(const char* rel, char* out, int n) {
-    snprintf(out, n, "%s/%s", msr_save_dir, rel[0] == '/' ? rel + 1 : rel);
+    snprintf(out, n, "%s/%s", g_root, rel[0] == '/' ? rel + 1 : rel);
     int len = (int)strlen(out);
     while (len > 0 && out[len - 1] == '/') out[--len] = 0;
 }
 
+static int make_dir(const char* p);
 static int is_formatted(void) {
     char p[600];
-    snprintf(p, sizeof p, "%s/.format", msr_save_dir);
+    if (g_root_extdata) { make_dir(g_root); return 1; }   // extra data: created on first use
+    snprintf(p, sizeof p, "%s/.format", g_root);
     FILE* f = fopen(p, "rb");
     if (f) fclose(f);
     return f != 0;
@@ -147,6 +174,7 @@ static int make_dir(const char* p) {
 }
 
 static u32 save_format(void) {
+    select_archive(0x4u);
     make_dir(msr_save_dir);
     char p[600];
     snprintf(p, sizeof p, "%s/.format", msr_save_dir);
@@ -241,12 +269,12 @@ static u32 open_file(u32 archive_id, u32 path_type, u32 path_ptr, u32 path_size,
         return h;
     }
     char rel[256];
-    if (archive_id == ARCHIVE_SAVEDATA) {
+    if (select_archive(archive_id)) {
         if (!is_formatted()) { *err = ERR_NOT_FORMATTED; return 0; }
         if (!read_path(path_type, path_ptr, path_size, rel, sizeof rel)) { *err = ERR_INVALID_PATH; return 0; }
         int f = -1;
         *err = save_open_file(rel, flags, &f);
-        msr_receipt("fs: save data open \"%s\" flags %X -> %08X", rel, flags, *err);
+        msr_receipt("fs: archive %X open \"%s\" flags %X -> %08X", archive_id, rel, flags, *err);
         return *err ? 0 : file_session(f);
     }
     read_path(path_type, path_ptr, path_size, rel, sizeof rel);
@@ -269,6 +297,7 @@ static int fs_file(Ipc* q, KObject* o) {
             got = (u32)fread(g_mem + dst, 1, want, f->fp);
             { extern void (*pica_invalidate_hook)(u32, u32); if (pica_invalidate_hook) pica_invalidate_hook(dst, got); }
         }
+        { extern volatile u32 msr_work_done; msr_work_done++; }
         msr_log("fs: read %X bytes at %llX -> %08X (%X read)", size, (unsigned long long)off, dst, got);
         ipc_set(q, 0, IPC_HDR(0x0802, 2, 2));
         ipc_set(q, 1, 0);
@@ -316,10 +345,18 @@ static int fs_file(Ipc* q, KObject* o) {
         return 1;
     }
     case 0x0808:  // Close
-        if (f->fp) fclose(f->fp);
-        f->fp = 0;   // the game closes the session handle itself
+        if (f->fp && --f->refs <= 0) { fclose(f->fp); f->fp = 0; }   // the game closes the handle itself
         ipc_reply(q, 0, 0);
         return 1;
+    case 0x080C: {  // OpenLinkFile: a second session on the same open file (ALBW, its save files)
+        f->refs++;
+        u32 h = file_session((int)o->addr);
+        ipc_set(q, 0, IPC_HDR(0x080C, 1, 2));
+        ipc_set(q, 1, 0);
+        ipc_set(q, 2, 0x10);
+        ipc_set(q, 3, h);
+        return 1;
+    }
     case 0x0807: case 0x0809: case 0x080A:  // SetAttributes, Flush, SetPriority
         ipc_reply(q, 0, 0);
         return 1;
@@ -414,12 +451,13 @@ int svc_fs(Ipc* q) {
     }
     case 0x080C: {  // OpenArchive(archive id, path type, path size, path) -> archive handle (u64)
         u32 id = ipc_get(q, 1);
-        if (id == ARCHIVE_SAVEDATA && !is_formatted()) {
+        if (select_archive(id) && !is_formatted()) {
             msr_receipt("fs: OpenArchive save data: not formatted yet");
             ipc_error(q, ERR_NOT_FORMATTED);
             return 1;
         }
-        msr_receipt("fs: OpenArchive %X", id);
+        { char ap[64]; read_path(ipc_get(q, 2), ipc_get(q, 5), ipc_get(q, 3), ap, sizeof ap);
+          msr_receipt("fs: OpenArchive %X path type %u \"%s\"", id, ipc_get(q, 2), ap); }
         u32 w[2] = {0x10000u | id, 0};
         ipc_reply(q, w, 2);
         return 1;
@@ -435,7 +473,7 @@ int svc_fs(Ipc* q) {
         return 1;
     }
     case 0x0804: case 0x0806: case 0x0807: {  // DeleteFile / DeleteDirectory(Recursively)
-        u32 r = archive_of(q, 2) != ARCHIVE_SAVEDATA ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 7, rel, sizeof rel);
+        u32 r = !select_archive(archive_of(q, 2)) ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 7, rel, sizeof rel);
         if (!r) {
             host_path(rel, hp, sizeof hp);
             int kind = path_kind(hp);
@@ -448,7 +486,7 @@ int svc_fs(Ipc* q) {
     }
     case 0x0805: case 0x080A: {  // RenameFile / RenameDirectory
         char rel2[256], hp2[600];
-        u32 r = archive_of(q, 2) != ARCHIVE_SAVEDATA ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 11, rel, sizeof rel);
+        u32 r = !select_archive(archive_of(q, 2)) ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 11, rel, sizeof rel);
         if (!r) r = save_path_arg(q, 8, 9, 13, rel2, sizeof rel2);
         if (!r) {
             host_path(rel, hp, sizeof hp);
@@ -461,7 +499,7 @@ int svc_fs(Ipc* q) {
         return 1;
     }
     case 0x0808: {  // CreateFile(transaction, archive u64, path type, path size, attributes, size u64, path)
-        u32 r = archive_of(q, 2) != ARCHIVE_SAVEDATA ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 10, rel, sizeof rel);
+        u32 r = !select_archive(archive_of(q, 2)) ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 10, rel, sizeof rel);
         u64 size = (u64)ipc_get(q, 7) | ((u64)ipc_get(q, 8) << 32);
         if (!r) {
             host_path(rel, hp, sizeof hp);
@@ -481,7 +519,7 @@ int svc_fs(Ipc* q) {
         return 1;
     }
     case 0x0809: {  // CreateDirectory(transaction, archive u64, path type, path size, attributes, path)
-        u32 r = archive_of(q, 2) != ARCHIVE_SAVEDATA ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 8, rel, sizeof rel);
+        u32 r = !select_archive(archive_of(q, 2)) ? ERR_UNSUPPORTED : save_path_arg(q, 4, 5, 8, rel, sizeof rel);
         if (!r) {
             host_path(rel, hp, sizeof hp);
             if (path_kind(hp)) r = ERR_DIR_EXISTS;
@@ -493,7 +531,7 @@ int svc_fs(Ipc* q) {
         return 1;
     }
     case 0x080B: {  // OpenDirectory(archive u64, path type, path size, path)
-        u32 r = archive_of(q, 1) != ARCHIVE_SAVEDATA ? ERR_UNSUPPORTED : save_path_arg(q, 3, 4, 6, rel, sizeof rel);
+        u32 r = !select_archive(archive_of(q, 1)) ? ERR_UNSUPPORTED : save_path_arg(q, 3, 4, 6, rel, sizeof rel);
         int d = -1;
         if (!r) r = save_open_dir(rel, &d);
         msr_receipt("fs: save data open directory \"%s\" -> %08X", rel, r);
@@ -524,7 +562,7 @@ int svc_fs(Ipc* q) {
         reply_result(q, ipc_get(q, 1) == ARCHIVE_SAVEDATA ? save_format() : ERR_INVALID_PATH);
         return 1;
     case 0x0845:  // GetFormatInfo(archive id, path type, path size, path)
-        if (ipc_get(q, 1) == ARCHIVE_SAVEDATA && is_formatted()) {
+        if (ipc_get(q, 1) == ARCHIVE_SAVEDATA && select_archive(ARCHIVE_SAVEDATA) && is_formatted()) {
             u32 w[4] = {0x80000, 16, 16, 0};
             ipc_reply(q, w, 4);
         } else ipc_error(q, ERR_NOT_FORMATTED);

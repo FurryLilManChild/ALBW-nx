@@ -2,6 +2,20 @@
 
 Newest first.
 
+## 2026-11-24: probe reaches the title screen (run 15)
+
+- Run 15 (40 s of game time, Linux probe, reference software renderer): the title screen with the
+  ZELDA logo over the Hyrule Castle flyover on the top screen, "Press A" on the bottom screen.
+  211,232 draws, 7,180 display transfers, 12 threads, save data and Play Coins extra data
+  created, no fatal stop (ended at the time limit).
+- Fixes since run 10: extra data archives 6 and 7 kept in host folders (extdata_6, extdata_7
+  beside save/); fs:file OpenLinkFile (0x080C) as a second session on the same file; stall
+  detection ignores repeated calls that did work (GX commands, file reads); discovery trusts
+  every pointer into code (lone rodata pointer 0x297A7C, `mov r0, r0` starts falling into the
+  next function).
+- Stand-in IPC replies seen so far (success, zero outputs): ndm:u 0006 0007 0014, ptm:u 000B
+  000C (pedometer), cecd:u 0012. To be reviewed in the first-boot sweep.
+
 ## 2026-11-24: first probe runs
 
 - Runs 3 to 8: srv, APT, ndm, cfg, fs (RomFS opened), hid, ptm, gsp (interrupt queue, shared

@@ -407,6 +407,7 @@ static void gx_run_queue(void) {
         if (!count) break;
         u32 entry = ring + 0x20 + (index % 15) * 0x20;
         wr32(ring, (ctl & 0xFFFF0000u) | ((index + 1) % 15) | ((count - 1) << 8));
+        { extern volatile u32 msr_work_done; msr_work_done++; }
         async_mode_check();
         if (g_async) {
             GxJob j = {JOB_GX, rd32(entry) & 0xFF};

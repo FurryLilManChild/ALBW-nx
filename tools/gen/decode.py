@@ -216,9 +216,10 @@ class Program:
             plain = ins.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID)
             if kind in ('return', 'ijump', 'table', 'jump') and plain:
                 ends += 1
-            elif kind in ('seq', 'call', 'cjump') and a + ins.size not in fn.insns and \
-                    a + ins.size not in self.entries:
-                return False
+            elif kind in ('seq', 'call', 'cjump') and a + ins.size not in fn.insns:
+                if a + ins.size not in self.entries:
+                    return False
+                ends += 1   # falls into a known function (ALBW 0x48CF50: `mov r0, r0` then one)
             # the ARM11's barriers are CP15 writes (mcr p15, #0, rX, c7, c10, #4 or #5): real code
             barrier = ins.mnem == 'mcr' and ins.op_str.startswith('p15, #0,') and ', c7, c10, #' in ins.op_str
             if kind == 'stop' or (ins.mnem.startswith(

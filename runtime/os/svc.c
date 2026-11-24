@@ -17,6 +17,7 @@
 #include "sched.h"
 
 static u32 g_heap_used, g_linear_used;
+volatile u32 msr_work_done;   // bumped by GX commands and file reads (stall detection)
 static unsigned g_svc_count, g_ipc_count;
 static unsigned g_svc_hist[0x80];
 unsigned msr_svc_limit = 2000000;
@@ -104,9 +105,12 @@ void msr_svc(Cpu* c, u32 imm) {
     msr_log("svc %02X r0=%08X r1=%08X r2=%08X r3=%08X lr=%08X", imm, r[0], r[1], r[2], r[3], r[14]);
     {
         // Stall detection: the same call with the same arguments from the same place, over and over.
-        static u32 last[6];
+        // A call that did real work each time (a GX command run, a file read) is not a stall:
+        // ALBW submits hundreds of DMA uploads through identical TriggerCmdReqQueue calls.
+        extern volatile u32 msr_work_done;
+        static u32 last[7];
         static unsigned repeats;
-        u32 cur[6] = {imm, r[0], r[1], r[2], r[3], r[14]};
+        u32 cur[7] = {imm, r[0], r[1], r[2], r[3], r[14], msr_work_done};
         if (!memcmp(cur, last, sizeof cur)) {
             if (++repeats >= 200) {
                 msr_receipt("probe: svc %02X repeated 200 times with the same arguments from lr %08X: "
