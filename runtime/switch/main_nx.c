@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test3"
+#define MSR_VERSION "0.0.1 test4"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -860,7 +860,7 @@ int main(int argc, char** argv) {
                 void dkr_fs_stats(unsigned* hits, unsigned* misses, unsigned* waits);
                 unsigned wt;
                 dkr_fs_stats(&h, &m, &wt);
-                msr_receipt("  fragment shaders: %u draws specialized, %u on the general one, %u waited for a compile", h, m, wt);
+                msr_receipt("  fragment shaders: %u draws specialized, %u on the general one, %u on the general one while compiling", h, m, wt);
                 void dkr_compile_stats(unsigned* compiled, unsigned* avg_ms, unsigned* max_ms, unsigned* pending);
                 unsigned cc, ca, cm, cp;
                 dkr_compile_stats(&cc, &ca, &cm, &cp);

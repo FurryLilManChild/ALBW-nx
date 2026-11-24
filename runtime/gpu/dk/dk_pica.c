@@ -1580,8 +1580,8 @@ static const DkShader* vs_select(void) {
 static unsigned g_fs_hits, g_fs_misses;
 // The fragment shader for this draw. *ez is set when it is the early-depth variant (no depth write;
 // the caller gives the viewport the PICA depth mapping instead): only for a z-buffer whose mapping
-// stays inside 0..1. Null while the configuration is being compiled on the Switch (the draw waits
-// out those frames rather than run on the general shader).
+// stays inside 0..1. While the configuration is being compiled on the Switch the draw runs on the
+// general shader.
 #define EZ_BIT (1ull << 63)
 static unsigned g_ez_draws, g_fs_waits;
 static const DkShader* fs_select(int* ez) {
@@ -1623,7 +1623,10 @@ static const DkShader* fs_select(int* ez) {
                     (unsigned long long)base);
         pica_fs_dump(base, g_fs_new_path);
     }
-    if (compile_request(key, 0, want_ez)) { g_fs_waits++; last = 0; return 0; }
+    // switch-test3: draws that waited out a compile froze the prologue for most of a second each
+    // time. Now the draw runs on the general shader while the specialized one compiles (looks may be
+    // slightly off for that moment); last stays empty so the next draw checks again.
+    if (compile_request(key, 0, want_ez)) { g_fs_waits++; last = 0; return &g_fsh; }
     g_fs_misses++;
     last_key = key; last_ez = 0;
     return last = &g_fsh;

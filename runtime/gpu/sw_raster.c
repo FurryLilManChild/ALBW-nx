@@ -129,14 +129,21 @@ static int wrap(int i, int n, u32 mode, int* border) {
     }
 }
 
+// Mipmap level per texture unit for the triangle being drawn (set by raster_tri from the triangle's
+// texel-to-pixel ratio, the register LOD bias and the min/max levels). The levels follow level 0 in
+// memory, each a quarter of the one before.
+static int g_tex_level[3];
+static const u32 k_tex_bits[16] = {32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8, 0, 0};
+
 static Color sample(int unit, float s, float t) {
     static const u32 k_regs[3][6] = {
-        {0x81, 0x82, 0x83, 0x85, 0x8E}, {0x91, 0x92, 0x93, 0x95, 0x96}, {0x99, 0x9A, 0x9B, 0x9D, 0x9E}};
+        {0x81, 0x82, 0x83, 0x85, 0x8E, 0x84}, {0x91, 0x92, 0x93, 0x95, 0x96, 0x94}, {0x99, 0x9A, 0x9B, 0x9D, 0x9E, 0x9C}};
     const u32* r = g_pica.reg;
     u32 dim = r[k_regs[unit][1]], par = r[k_regs[unit][2]];
     u32 h = dim & 0x7FF, w = (dim >> 16) & 0x7FF, fmt = r[k_regs[unit][4]] & 0xF;
     const u8* base = pica_ptr(r[k_regs[unit][3]] << 3);
     if (!base || !w || !h) return (Color){0, 0, 0, 1};
+    for (int k = 0; k < g_tex_level[unit] && w > 8 && h > 8; k++) { base += w * h * k_tex_bits[fmt] / 8; w >>= 1; h >>= 1; }
     int border = 0;
     int x = (int)floorf(s * w), y = (int)floorf(t * h);
     x = wrap(x, (int)w, (par >> 12) & 7, &border);
@@ -437,6 +444,29 @@ static void raster_tri(Target* T, const Screen* a, const Screen* b, const Screen
     void pica_lighting(const float* q, const float* view, const float (*tex)[4], float* prim, float* sec);
     int light_on = pica_lighting_on();
     int uv2_from_uv1 = (r[0x80] >> 13) & 1;
+    {   // one mipmap level per unit for the whole triangle (the reference renderer's approximation)
+        static const u32 k_lr[3][3] = {{0x82, 0x83, 0x84}, {0x92, 0x93, 0x94}, {0x9A, 0x9B, 0x9C}};
+        for (int u = 0; u < 3; u++) {
+            g_tex_level[u] = 0;
+            u32 lod = r[k_lr[u][2]], maxl = (lod >> 16) & 15, minl = (lod >> 24) & 15;
+            static int nomip = -1;
+            if (nomip < 0) nomip = getenv("MSR_NOMIP") ? 1 : 0;
+            if (nomip || !(tex_on & (1u << u)) || !maxl) continue;
+            u32 dim = r[k_lr[u][0]];
+            float tw = (float)((dim >> 16) & 0x7FF), th = (float)(dim & 0x7FF);
+            #define UVA(f) ((b->v.f[0] - a->v.f[0]) * (c->v.f[1] - a->v.f[1]) - (c->v.f[0] - a->v.f[0]) * (b->v.f[1] - a->v.f[1]))
+            float ta = u == 0 ? UVA(uv0) : (u == 1 || uv2_from_uv1) ? UVA(uv1) : UVA(uv2);
+            #undef UVA
+            ta = fabsf(ta) * tw * th;
+            float sa = fabsf(area);
+            float bias = (float)(((int)(lod & 0x1FFF) << 19) >> 19) / 256.f;
+            float l = (ta > 0 && sa > 0 ? 0.5f * log2f(ta / sa) : 0) + bias;
+            int li = (int)floorf(l + 0.5f);
+            if (li < (int)minl) li = (int)minl;
+            if (li > (int)maxl) li = (int)maxl;
+            g_tex_level[u] = li;
+        }
+    }
     for (int y = y0; y <= y1; y++) {
         for (int x = x0; x <= x1; x++) {
             float px = x + 0.5f, py = y + 0.5f;
@@ -494,6 +524,10 @@ void pica_draw_triangles(const PicaVertex* v, unsigned count) {
                 r[0x11D] << 3, r[0x11E] & 0x7FF, ((r[0x11E] >> 12) & 0x3FF) + 1, (r[0x117] >> 16) & 7, count / 3,
                 g_st_frag - f0, g_st_alpha - a0, g_st_depth - d0, g_st_written - w0, r[0x80] & 7, r[0x8E] & 15, r[0x96] & 15, r[0x9E] & 15,
                 r[0x8F] & 1);
+        msr_log("raster:   texpar 83 %08X 84 %08X 82 %08X | 93 %08X 94 %08X 92 %08X | uvsel 80 %08X", r[0x83], r[0x84], r[0x82], r[0x93], r[0x94], r[0x92], r[0x80]);
+        msr_log("raster:   light 1C3 %08X 1C4 %08X 1C2 %08X 1D0 %08X 1D1 %08X 1D2 %08X 1D9 %08X | tev0 %08X %08X %08X %08X tev1 %08X %08X %08X %08X tev2 %08X %08X %08X %08X",
+                r[0x1C3], r[0x1C4], r[0x1C2], r[0x1D0], r[0x1D1], r[0x1D2], r[0x1D9], r[0xC0], r[0xC1], r[0xC2], r[0xC3],
+                r[0xC8], r[0xC9], r[0xCA], r[0xCB], r[0xD0], r[0xD1], r[0xD2], r[0xD3]);
         msr_log("raster:   depth scale %g offset %g map %u depthreg %08X stencil %08X v0 z/w %g w %g", pica_f24(r[0x4D]), pica_f24(r[0x4E]),
                 r[0x6D] & 1, r[0x107], r[0x105], v[0].pos.z / v[0].pos.w, v[0].pos.w);
         if (count / 3 <= 2) {
