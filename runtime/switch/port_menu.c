@@ -12,6 +12,8 @@ void dkr_set_sync_mode(int m);   // gpu/dk/dk_pica.c
 void dkr_set_pacing(int on);     // gpu/dk/dk_pica.c
 void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c
 void fp_set_enabled(int on);   // gpu/frame_plan.c
+void dkr_set_gpu_test(int m);   // gpu/dk/dk_pica.c
+int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (this session only, not saved)
 void dkr_set_img_path(int on);    // gpu/dk/dk_pica.c
 void dkr_set_scale(int halves);   // gpu/dk/dk_pica.c
 extern volatile u32 msr_frame_limit_ms;   // os/sched.c
@@ -51,7 +53,7 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_COPIES, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
 
 // ---- clocks -----------------------------------------------------------------------------------------
 // The clocks the system had when the port first changed one, put back when the port exits.
@@ -207,6 +209,7 @@ static void draw(void) {
         else if (r == ROW_PACING) { label = "Frame pacing"; snprintf(v, sizeof v, "< %s >", g_set.pacing ? "On" : "Off"); }
         else if (r == ROW_GXT) { label = "Graphics thread"; snprintf(v, sizeof v, "< %s >", g_set.gxthread ? "Off" : "On"); }
         else if (r == ROW_DESC) { label = "Texture bindings"; snprintf(v, sizeof v, "< %s >", g_set.desc_per_draw ? "Per draw" : "Shared"); }
+        else if (r == ROW_GPUTEST) { static const char* gn[3] = {"Off", "Skip draws", "Flat pixels"}; label = "GPU test"; snprintf(v, sizeof v, "< %s >", gn[g_gpu_test_mode]); }
         else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
         else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
         else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
@@ -276,6 +279,12 @@ u32 port_menu_input(u64 held) {
             g_set.gxthread = !g_set.gxthread;
             msr_gx_async = !g_set.gxthread;
             msr_receipt("menu: graphics thread %s", g_set.gxthread ? "off" : "on");
+            g_dirty = 1;
+        }
+        if (dx && g_row == ROW_GPUTEST) {
+            g_gpu_test_mode = (g_gpu_test_mode + 3 + dx) % 3;
+            dkr_set_gpu_test(g_gpu_test_mode);
+            msr_receipt("menu: GPU test %s", g_gpu_test_mode == 0 ? "off" : g_gpu_test_mode == 1 ? "skip draws" : "flat pixels");
             g_dirty = 1;
         }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_SKIP) {

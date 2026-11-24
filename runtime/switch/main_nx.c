@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test9"
+#define MSR_VERSION "0.0.1 test10"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -823,6 +823,8 @@ int main(int argc, char** argv) {
         dkr_load_pack(msr_pack_data, msr_pack_data ? (size_t)(msr_pack_end - msr_pack_data) : 0, vs_new, fs_new);
         void dkr_compiler_init(const char* cache_dir);
         dkr_compiler_init(DIR "/shadercache");
+        void dkr_set_fsrec(const u8* rec, size_t size);
+        dkr_set_fsrec(msr_fsrec_data, msr_fsrec_data ? (size_t)(msr_fsrec_end - msr_fsrec_data) : 0);
         void dkr_selftest(const u8* rec, size_t size, const char* png_path);
         char st_png[300];
         snprintf(st_png, sizeof st_png, "%s/selftest.png", g_run_dir);
@@ -891,8 +893,10 @@ int main(int argc, char** argv) {
                 void dkr_fs_stats(unsigned* hits, unsigned* misses, unsigned* waits);
                 unsigned wt;
                 dkr_fs_stats(&h, &m, &wt);
-                msr_receipt("  fragment shaders: %u draws specialized, %u on the general one, %u on the general one while compiling", h, m, wt);
-                unsigned fs_draws = h + m + wt;
+                unsigned dkr_fs_near_stat(void);
+                unsigned nr = dkr_fs_near_stat();
+                msr_receipt("  fragment shaders: %u draws specialized, %u on the general one, %u on a close match and %u on the general one while compiling", h, m, nr, wt);
+                unsigned fs_draws = h + m + wt + nr;
                 void dkr_compile_stats(unsigned* compiled, unsigned* avg_ms, unsigned* max_ms, unsigned* pending);
                 unsigned cc, ca, cm, cp;
                 dkr_compile_stats(&cc, &ca, &cm, &cp);
@@ -905,9 +909,11 @@ int main(int argc, char** argv) {
                     void dkr_draw_stats(unsigned* desc_written, unsigned* push_skipped, unsigned* bind_skipped);
                     unsigned dw, ps, bsk;
                     dkr_draw_stats(&dw, &ps, &bsk);
-                    msr_receipt("  per draw: %.1f us of GPU time over %u draws (texture bindings %s, state uploads %s); %u descriptors written, %u uniform uploads and %u state binds skipped",
+                    extern int g_gpu_test_mode;
+                    msr_receipt("  per draw: %.1f us of GPU time over %u draws (texture bindings %s, state uploads %s, GPU test %s); %u descriptors written, %u uniform uploads and %u state binds skipped",
                                 fs_draws ? gd * 1000.0 / fs_draws : 0.0, fs_draws, g_set.desc_per_draw ? "per draw" : "shared",
-                                g_set.state_every ? "every draw" : "on change", dw, ps, bsk);
+                                g_set.state_every ? "every draw" : "on change",
+                                g_gpu_test_mode == 0 ? "off" : g_gpu_test_mode == 1 ? "skip draws" : "flat pixels", dw, ps, bsk);
                 }
                 {   // switch-test5: where waits went
                     u64 dkr_qlock_stat(void);

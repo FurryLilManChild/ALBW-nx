@@ -229,6 +229,9 @@ static unsigned g_barriers_asked, g_barriers_done;
 //    it), bound once per command list; a draw only binds texture handles.
 //  - state uploads: each draw pushed 3.7 KB of uniforms and re-bound every state object. On change:
 //    pushed and bound only when different from the last draw's (in this command list).
+static volatile int g_gpu_test;   // switch-test10 port menu "GPU test": 0 off, 1 draws skipped (only their setup reaches the GPU), 2 flat pixel shader
+static const DkShader* g_flat_fsh;
+void dkr_set_gpu_test(int m) { g_gpu_test = m; }
 static volatile int g_desc_shared = 1, g_state_cache = 1;
 void dkr_set_draw_opts(int shared_desc, int state_cache) { g_desc_shared = shared_desc; g_state_cache = state_cache; }
 #define DESC_N 4096
@@ -1210,6 +1213,7 @@ static int dk_draw(int indexed) {
     int ez = 0;
     DkShader const* sh[2] = {vs_select(), fs_select(&ez)};
     if (!sh[1]) return 1;   // its fragment shader is still compiling: this draw sits out
+    if (g_gpu_test == 2 && g_flat_fsh) { sh[1] = g_flat_fsh; ez = 0; }   // GPU test: pixel cost taken out
     DkViewport vp = {(float)vx, (float)vy, 2 * vw, 2 * vh, 0.0f, 1.0f};
     if (ez) {   // the PICA depth mapping in the viewport: depth = offset + (-z/w) * (-scale)
         float scale = pica_f24(r[0x4D]), offset = pica_f24(r[0x4E]);
@@ -1235,12 +1239,12 @@ static int dk_draw(int indexed) {
     { static DkShader const* last[2]; if (cache && last[0] == sh[0] && last[1] == sh[1]) g_state_binds_skipped++; else { dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, sh, 2); last[0] = sh[0]; last[1] = sh[1]; } }
     u32 mode = (r[0x25E] >> 8) & 3;
     DkPrimitive prim = mode == 1 ? DkPrimitive_TriangleStrip : mode == 2 ? DkPrimitive_TriangleFan : DkPrimitive_Triangles;
-    if (indexed) {
+    if (g_gpu_test == 1) {}   // GPU test: everything but the draw itself
+    else if (indexed) {
         dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint16, g_dyn_gpu + ioff);
         dkCmdBufDrawIndexed(g_cmd, prim, n, 1, 0, 0, 0);
         GPU_WORK();
-    } else dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0);
-    GPU_WORK();
+    } else { dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0); GPU_WORK(); }
     g_state_valid = 1;   // what this list has bound is now known (state uploads: on change)
     if (r[0x113] && ((dm >> 8) & 0xF)) cs->gpu_dirty = 1;
     if (++g_draws_since_flush >= 256) flush(0);
@@ -1697,6 +1701,81 @@ static const DkShader* vs_select(void) {
     return last = &g_vsh;
 }
 
+// ---- switch-test10: a close match while a fragment shader compiles ------------------------------
+// The general shader cost 4 to 5 times a specialized one per draw, so a burst of new shaders made a
+// slow stretch. While a configuration compiles, its draws use the packed shader whose configuration
+// is closest instead: same texture units, lighting on or off, alpha test on or off and w-buffer,
+// and the fewest other key registers different (at most NEAR_MAX). The pack's configurations come
+// from the fs.bin built into the .nro (dkr_set_fsrec). Usually a lighting detail differs, so the
+// draw looks nearly right for the moment the compile takes.
+#define NEAR_MAX 16
+#define NEAR_REGS 45
+static u32 g_near_n, g_near_regs[NEAR_REGS];
+static u64* g_near_key;
+static u32 (*g_near_vals)[NEAR_REGS];
+static u32* g_near_wbuf;
+static unsigned g_fs_near;   // draws on a close match while their shader compiled (per report)
+void dkr_set_fsrec(const u8* rec, size_t size) {
+    if (!rec || size < 20) return;
+    u32 n = 0;
+    for (size_t pos = 0; pos + 16 <= size;) {
+        u32 h[4];
+        memcpy(h, rec + pos, 16);
+        if (h[3] == NEAR_REGS) n++;
+        pos += 16 + 8 * (size_t)h[3] + 4;
+    }
+    g_near_key = (u64*)malloc(n * sizeof *g_near_key);
+    g_near_vals = malloc(n * sizeof *g_near_vals);
+    g_near_wbuf = (u32*)malloc(n * sizeof *g_near_wbuf);
+    if (!g_near_key || !g_near_vals || !g_near_wbuf) return;
+    for (size_t pos = 0; pos + 16 <= size;) {
+        u32 h[4];
+        memcpy(h, rec + pos, 16);
+        if (h[3] == NEAR_REGS && g_near_n < n) {
+            u32 k = g_near_n++;
+            g_near_key[k] = (u64)h[1] | ((u64)h[2] << 32);
+            for (u32 i = 0; i < NEAR_REGS; i++) {
+                u32 rv[2];
+                memcpy(rv, rec + pos + 16 + 8 * i, 8);
+                g_near_regs[i] = rv[0];
+                g_near_vals[k][i] = rv[1];
+            }
+            memcpy(&g_near_wbuf[k], rec + pos + 16 + 8 * NEAR_REGS, 4);
+        }
+        pos += 16 + 8 * (size_t)h[3] + 4;
+    }
+    msr_receipt("gpu: %u packed configurations available as close matches while shaders compile", g_near_n);
+}
+// The closest packed shader for the current configuration, or 0 when none is close enough.
+static const DkShader* nearest_fs(u64 base) {
+    static u64 cache_key[256];
+    static const DkShader* cache_sh[256];
+    static unsigned cache_n;
+    for (unsigned k = 0; k < cache_n; k++) if (cache_key[k] == base) return cache_sh[k];
+    u32 regs[64], vals[64], wbuf;
+    unsigned np = pica_fs_pairs(regs, vals, &wbuf);
+    const DkShader* best = 0;
+    if (np == NEAR_REGS && g_near_n) {
+        int bi = -1;
+        unsigned bd = NEAR_MAX + 1;
+        for (u32 k = 0; k < g_near_n; k++) {
+            if (g_near_wbuf[k] != wbuf) continue;
+            unsigned d = 0;
+            int ok = 1;
+            for (u32 i = 0; i < NEAR_REGS && ok; i++) {
+                u32 a = g_near_vals[k][i], b = vals[i], r = g_near_regs[i];
+                if (r == 0x80 || r == 0x8F || r == 0x1C6) { if (a != b) ok = 0; }
+                else if (r == 0x104) { if ((a ^ b) & 1) ok = 0; else if (a != b) d++; }
+                else if (a != b) d++;
+            }
+            if (ok && d < bd) { bd = d; bi = (int)k; if (!d) break; }
+        }
+        if (bi >= 0) best = pack_find(g_near_key[bi]);
+    }
+    if (cache_n < 256) { cache_key[cache_n] = base; cache_sh[cache_n] = best; cache_n++; }
+    return best;
+}
+
 static unsigned g_fs_hits, g_fs_misses;
 // The fragment shader for this draw. *ez is set when it is the early-depth variant (no depth write;
 // the caller gives the viewport the PICA depth mapping instead): only for a z-buffer whose mapping
@@ -1746,12 +1825,19 @@ static const DkShader* fs_select(int* ez) {
     // switch-test3: draws that waited out a compile froze the prologue for most of a second each
     // time. Now the draw runs on the general shader while the specialized one compiles (looks may be
     // slightly off for that moment); last stays empty so the next draw checks again.
-    if (compile_request(key, 0, want_ez)) { g_fs_waits++; last = 0; return &g_fsh; }
+    if (compile_request(key, 0, want_ez)) {
+        last = 0;   // the next draw checks again
+        const DkShader* nsh = nearest_fs(base);
+        if (nsh) { g_fs_near++; return nsh; }
+        g_fs_waits++;
+        return &g_fsh;
+    }
     g_fs_misses++;
     last_key = key; last_ez = 0;
     return last = &g_fsh;
 }
 
+unsigned dkr_fs_near_stat(void) { unsigned v = g_fs_near; g_fs_near = 0; return v; }
 void dkr_fs_stats(unsigned* hits, unsigned* misses, unsigned* waits) { *hits = g_fs_hits; *misses = g_fs_misses; *waits = g_fs_waits; g_fs_hits = g_fs_misses = g_fs_waits = 0; }
 static u64 g_queue_ms_max, g_queue_ms_sum, g_queue_n;   // compile request to ready, per report
 void dkr_queue_stats(u64* max_ms, u64* avg_ms) { *max_ms = g_queue_ms_max; *avg_ms = g_queue_n ? g_queue_ms_sum / g_queue_n : 0; g_queue_ms_max = g_queue_ms_sum = g_queue_n = 0; }
@@ -2061,6 +2147,20 @@ void dkr_compiler_init(const char* cache_dir) {
     Result rc = threadCreate(&g_cthread, compile_thread, 0, 0, 4u << 20, 0x3B, 2);   // switch-test5: below present (0x2C), audio (0x2A) and the graphics thread (0x2C); 0x3B is the lowest homebrew may use
     if (R_SUCCEEDED(rc)) rc = threadStart(&g_cthread);
     g_compiler_on = R_SUCCEEDED(rc);
+    {   // the GPU test's flat pixel shader (one color, no inputs)
+        char path[300];
+        snprintf(path, sizeof path, "%s/flat_test.dksh", cache_dir);
+        static const char flat[] = "#version 460\nlayout (location = 0) out vec4 o;\nvoid main() { o = vec4(1.0, 0.0, 1.0, 1.0); }\n";
+        FILE* f = 0;
+        if (msr_uam_compile_frag(flat, path) && (f = fopen(path, "rb"))) {
+            static u8 buf[65536];
+            size_t sz = fread(buf, 1, sizeof buf, f);
+            if (rt_install(~0ull - 100, buf, (u32)sz)) g_flat_fsh = &g_rt[g_rt_n - 1].sh;
+        }
+        if (f) fclose(f);
+        remove(path);
+        msr_receipt("gpu: GPU test flat pixel shader %s", g_flat_fsh ? "ready" : "could not be made");
+    }
     msr_receipt("gpu: %u compiled shaders loaded from %s; compiling on the Switch %s (thread priority 0x3B, core 2, result %08X)",
                 g_cache_loaded, cache_dir, g_compiler_on ? "is on" : "could not start", rc);
 }
