@@ -2,6 +2,16 @@
 
 Newest first.
 
+## 2026-11-24: switch-test1 handed over
+
+- First-boot sweep done (docs/sweep.md). NRO built in the cloud from commit 2c91564 with the
+  devkitA64 image (mirror.gcr.io; Docker Hub was rate-limited), libuam (on-console shader
+  compiler) linked in, no shader pack yet. albw-nx.nro sha256
+  b9a6bcb83928e8a98364ad802aab4cab68c541484dc30090ab94f68b3f1e6d94 (29,254,231 bytes; holds
+  translated game code: never published).
+- Test folder: out\sd\switch\albw-nx with the NRO, code.bin, exheader.bin, romfs.bin and an
+  empty `debug` file (pictures every 30 s into the run's log folder).
+
 ## 2026-11-24: probe reaches the title screen (run 15)
 
 - Run 15 (40 s of game time, Linux probe, reference software renderer): the title screen with the
