@@ -409,7 +409,14 @@ static void gx_run_queue(void) {
         wr32(ring, (ctl & 0xFFFF0000u) | ((index + 1) % 15) | ((count - 1) << 8));
         { extern volatile u32 msr_work_done; msr_work_done++; }
         async_mode_check();
-        if (g_async) {
+        if (g_async && (rd32(entry) & 0xFF) == 0x00) {
+            // DMA runs here, on the game's thread, once the graphics thread has caught up: ALBW
+            // polls for the DMA-done interrupt in a loop with no kernel call (0x504ED0 calling
+            // 0x600634), so an interrupt the graphics thread finishes later would never be
+            // delivered and the game hangs (switch-test1). Delivered at once, as on the 3DS.
+            gx_drain();
+            gx_command(entry);
+        } else if (g_async) {
             GxJob j = {JOB_GX, rd32(entry) & 0xFF};
             for (int k = 0; k < 7; k++) j.d[k] = rd32(entry + 4 + 4 * k);
             job_push(&j);

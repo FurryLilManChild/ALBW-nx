@@ -17,3 +17,9 @@ MSR-nx's list (in that repo's docs/pitfalls.md) applies here too. New ones:
   (shared code, svc and CP15 barriers allowed), and every rejected literal is listed for review.
 - MSR-nx took the current-thread pseudo-handle to be 0xFFFF8001 (that is the current process);
   ALBW uses 0xFFFF8000 and stopped. Check pseudo-handles and every stand-in against 3dbrew.
+- Planned the first Switch test around shaders recorded during play, against the standing rule
+  (shaders come from the game's own files, all of them, compiled up front). For a 3DS game that
+  means the PICA command lists and DVLBs in the RomFS (tools/shaders/extract_cmdlists.py).
+- The probe kept GX work on the game's thread while the Switch build runs it on its own core, so
+  a hang that only happens with the graphics thread on reached the owner. Run the probe in the
+  Switch's mode (MSR_GXASYNC=1) before a Switch test.

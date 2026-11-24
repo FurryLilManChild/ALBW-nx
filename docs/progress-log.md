@@ -2,6 +2,27 @@
 
 Newest first.
 
+## 2026-11-24: switch-test1 result, shaders from the game's files
+
+- switch-test1 (owner's Switch): black screen. Log: the game came up (12 threads, RomFS, gsp)
+  and then made no frames; no game idle time. Reproduced in the cloud probe with the graphics
+  thread on (MSR_GXASYNC=1), caught with gdb: a game thread polls for the DMA-done interrupt in
+  a loop with no kernel call (0x504ED0 calling 0x600634), and interrupts the graphics thread
+  finishes are only delivered at the next thread switch. Fix: GX DMA runs on the game's thread
+  after the graphics thread has caught up (gx_drain), so its interrupt is delivered at once.
+  Probe run 18 with the graphics thread on: past the hang, 144,939 draws in 30 s.
+- Shaders from the game's files (tools/shaders/extract_cmdlists.py): ALBW keeps its shaders as
+  PICA command lists in SPBD3 packages (RegionBoot.szs, Demo.szs) and 3,164 BCH models, plus 41
+  DVLB binaries. Replaying every list: 988 vertex shader configurations; all 9 the game used in
+  probe run 16 are among them, with the runtime's own keys (tools/shaders/pica_keys.py).
+- pica2glsl.py: if/else written as two forward jumps (ALBW's skinning shaders) now translates;
+  987 of 988 configurations translate (was 927, and 6 of the 9 used ones were interpreter-only).
+  Probe check (MSR_VS_CHECK) over 30 s: 863,808 vertices compared, 0 differ.
+- Fragment keys: the lighting setup registers left the key (they stay uniforms). Fragment setups
+  from the files: 13,236 (TEV state carried list to list, times the texture-unit settings the
+  code may pick), but the code also sets lighting on/off, alpha test and other bits per draw:
+  only 6 of the 58 setups seen in the probe match. Not packed; the 58 seen are.
+
 ## 2026-11-24: switch-test1 handed over
 
 - First-boot sweep done (docs/sweep.md). NRO built in the cloud from commit 2c91564 with the

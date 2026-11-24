@@ -67,6 +67,7 @@ class Translator:
         self.lines = []
         self.used_inputs = set()
         self.depth = 0
+        self.njumps = 0
 
     def out(self, s, ind):
         self.lines.append('    ' * ind + s)
@@ -111,6 +112,9 @@ class Translator:
     @staticmethod
     def boolu(w):
         return '((bools >> %du) & 1u) != 0u' % ((w >> 22) & 15)
+
+    def jumpcond(self, w, op, N):
+        return self.flowcond(w) if op == 0x2C else '(%s) != %s' % (self.boolu(w), 'true' if N & 1 else 'false')
 
     def emit(self, start, end, ind, loops):
         """Emits instructions start <= pc < end at indent ind; loops = number of enclosing LOOPs."""
@@ -258,7 +262,26 @@ class Translator:
             elif op in (0x2C, 0x2D):   # JMPC, JMPU: forward jumps inside the block only
                 if not (pc < D <= end):
                     raise Untranslatable('jump at %03X to %03X leaves its block' % (pc, D))
-                cond = self.flowcond(w) if op == 0x2C else '(%s) != %s' % (self.boolu(w), 'true' if N & 1 else 'false')
+                cond = self.jumpcond(w, op, N)
+                # if/else written with two jumps (albw-nx: ALBW's skinning shaders): the skipped
+                # part ends with a second forward jump, to E, over the "else" part D..E. The second
+                # jump is only taken on the path that ran the first part.
+                w2 = self.code[D - 1] if D - 1 > pc else 0
+                op2 = w2 >> 26
+                E = (w2 >> 10) & 0xFFF
+                if op2 in (0x2C, 0x2D) and D < E <= end:
+                    self.njumps += 1
+                    flag = 'j%d' % self.njumps
+                    self.out('bool %s = false;' % flag, ind)
+                    self.out('if (!(%s)) {' % cond, ind)
+                    self.emit(pc + 1, D - 1, ind + 1, loops)
+                    self.out('%s = %s;' % (flag, self.jumpcond(w2, op2, w2 & 0xFF)), ind + 1)
+                    self.out('}', ind)
+                    self.out('if (!%s) {' % flag, ind)
+                    self.emit(D, E, ind + 1, loops)
+                    self.out('}', ind)
+                    pc = E
+                    continue
                 self.out('if (!(%s)) {' % cond, ind)
                 self.emit(pc + 1, D, ind + 1, loops)
                 self.out('}', ind)

@@ -393,12 +393,14 @@ static const u32 k_fs_regs[][2] = {
     {0xD8, 0x0FFF0FFF}, {0xD9, 0x00FFFFFF}, {0xDA, 0x000F000F}, {0xDC, 0x00030003},
     {0xF0, 0x0FFF0FFF}, {0xF1, 0x00FFFFFF}, {0xF2, 0x000F000F}, {0xF4, 0x00030003},
     {0xF8, 0x0FFF0FFF}, {0xF9, 0x00FFFFFF}, {0xFA, 0x000F000F}, {0xFC, 0x00030003},
-    // lighting (zero when lighting is off)
-    {0x1C2, 7}, {0x1C3, ~0u}, {0x1C4, ~0u}, {0x1D0, ~0u}, {0x1D1, ~0u}, {0x1D2, ~0u}, {0x1D9, ~0u},
-    {0x149, 0xF}, {0x159, 0xF}, {0x169, 0xF}, {0x179, 0xF}, {0x189, 0xF}, {0x199, 0xF}, {0x1A9, 0xF}, {0x1B9, 0xF},
+    // The lighting setup (light count and kinds, lookup-table inputs and scales: 0x1C2 to 0x1D9,
+    // 0x149 to 0x1B9) is not part of the key in albw-nx: it stays a uniform in every specialized
+    // shader. ALBW sets it per scene from its code, so with it in the key no configuration could be
+    // known ahead from the game's files (tools/shaders/extract_cmdlists.py); 0x8F and 0x1C6 above
+    // still say whether lighting runs at all.
 };
 #define FS_NREGS (sizeof k_fs_regs / sizeof k_fs_regs[0])
-#define FS_LIGHT_FIRST 30
+#define FS_LIGHT_FIRST FS_NREGS   // (no lighting registers in the key)
 const char* pica_fs_dump_path;
 
 static void fs_values(u32* v) {
