@@ -20,6 +20,8 @@ typedef struct {
     int gxthread;      // the graphics thread: 0 on (os/hle_hid_gsp.c msr_gx_async), 1 off
     int fps60;         // frame rate: 0 the 3DS's 30, 1 60 (os/sched.c msr_frame_limit_ms)
     int pacing;        // frame pacing: 1 the game stays at most a few pictures ahead of the GPU (dk_pica.c dk_latch), 0 off
+    int desc_per_draw; // texture bindings: 0 shared pool (switch-test6), 1 per draw as before
+    int state_every;   // state uploads: 0 only on change (switch-test6), 1 every draw as before
     int copies;        // GX copies and transfers: 0 from render target images, 1 through VRAM (dk_pica.c img_source)
     u64 bind[NBIND];   // Switch button (HidNpadButton_*) for A, B, X, Y, L, R, Start, Select, Next beam
 } PortSettings;

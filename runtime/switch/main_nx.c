@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test5"
+#define MSR_VERSION "0.0.1 test6"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -886,6 +886,7 @@ int main(int argc, char** argv) {
                 unsigned wt;
                 dkr_fs_stats(&h, &m, &wt);
                 msr_receipt("  fragment shaders: %u draws specialized, %u on the general one, %u on the general one while compiling", h, m, wt);
+                unsigned fs_draws = h + m + wt;
                 void dkr_compile_stats(unsigned* compiled, unsigned* avg_ms, unsigned* max_ms, unsigned* pending);
                 unsigned cc, ca, cm, cp;
                 dkr_compile_stats(&cc, &ca, &cm, &cp);
@@ -894,6 +895,14 @@ int main(int argc, char** argv) {
                 unsigned gd, gv, go;
                 dkr_gpu_times(&gd, &gv, &go);
                 msr_receipt("  GPU time: draws %u ms, VRAM work %u ms, elsewhere or idle %u ms", gd, gv, go);
+                {   // switch-test6: the per-draw cost and what the two draw switches saved
+                    void dkr_draw_stats(unsigned* desc_written, unsigned* push_skipped, unsigned* bind_skipped);
+                    unsigned dw, ps, bsk;
+                    dkr_draw_stats(&dw, &ps, &bsk);
+                    msr_receipt("  per draw: %.1f us of GPU time over %u draws (texture bindings %s, state uploads %s); %u descriptors written, %u uniform uploads and %u state binds skipped",
+                                fs_draws ? gd * 1000.0 / fs_draws : 0.0, fs_draws, g_set.desc_per_draw ? "per draw" : "shared",
+                                g_set.state_every ? "every draw" : "on change", dw, ps, bsk);
+                }
                 {   // switch-test5: where waits went
                     u64 dkr_qlock_stat(void);
                     void dkr_pace_stats(u64* total_ns, u64* max_ns);
@@ -940,7 +949,7 @@ int main(int argc, char** argv) {
                         msr_receipt("  game frames: %u, %u of them late (missed a 60 Hz slot), %u missed two or more; longest %.1f ms",
                                     fg[0] - f0[0], fg[1] - f0[1], fg[2] - f0[2], msr_frame_worst_ns / 1e6);
                     else
-                        msr_receipt("  game frames: %u (frame rate 30), %u more than 35 ms after the last; longest %.1f ms",
+                        msr_receipt("  game frames: %u, %u more than 35 ms after the last; longest %.1f ms",
                                     fg[0] - f0[0], fg[2] - f0[2], msr_frame_worst_ns / 1e6);
                     msr_frame_worst_ns = 0;
                     for (int k = 0; k < 3; k++) f0[k] = fg[k];

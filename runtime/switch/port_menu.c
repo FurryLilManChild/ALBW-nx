@@ -10,6 +10,7 @@
 
 void dkr_set_sync_mode(int m);   // gpu/dk/dk_pica.c
 void dkr_set_pacing(int on);     // gpu/dk/dk_pica.c
+void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c
 void dkr_set_img_path(int on);    // gpu/dk/dk_pica.c
 void dkr_set_scale(int halves);   // gpu/dk/dk_pica.c
 extern volatile u32 msr_frame_limit_ms;   // os/sched.c
@@ -49,7 +50,7 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_SCALE, ROW_RATE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_COPIES, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_COPIES, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
 
 // ---- clocks -----------------------------------------------------------------------------------------
 // The clocks the system had when the port first changed one, put back when the port exits.
@@ -104,7 +105,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw=%d\nstateevery=%d\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -133,14 +134,19 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
+            else if (sscanf(line, "descperdraw=%d", &v) == 1) g_set.desc_per_draw = v != 0;
+            else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
             else if (sscanf(line, "bind%d=%llu", &k, &b) == 2 && k >= 0 && k < NBIND) g_set.bind[k] = b;
         }
         fclose(f);
         found = 1;
     }
     dkr_set_sync_mode(g_set.sync);
+    g_set.fps60 = 1;   // ALBW runs at 60 on the 3DS: MSR-nx's 30 setting only slowed the screen loop here (switch-test6)
     dkr_set_pacing(g_set.pacing);
     msr_receipt("menu: frame pacing %s", g_set.pacing ? "on" : "off");
+    dkr_set_draw_opts(!g_set.desc_per_draw, !g_set.state_every);
+    msr_receipt("menu: texture bindings %s, state uploads %s", g_set.desc_per_draw ? "per draw" : "shared", g_set.state_every ? "every draw" : "on change");
     dkr_set_img_path(!g_set.copies);
     dkr_set_scale(2 + g_set.scale);
     fps_apply();
@@ -195,7 +201,8 @@ static void draw(void) {
         else if (r == ROW_SYNC) { static const char* sn[3] = {"Safe", "Fewer waits", "Lean"}; label = "GPU sync"; snprintf(v, sizeof v, "< %s >", sn[g_set.sync]); }
         else if (r == ROW_PACING) { label = "Frame pacing"; snprintf(v, sizeof v, "< %s >", g_set.pacing ? "On" : "Off"); }
         else if (r == ROW_GXT) { label = "Graphics thread"; snprintf(v, sizeof v, "< %s >", g_set.gxthread ? "Off" : "On"); }
-        else if (r == ROW_RATE) { label = "Frame rate"; snprintf(v, sizeof v, "< %s >", g_set.fps60 ? "60" : "30 (3DS)"); }
+        else if (r == ROW_DESC) { label = "Texture bindings"; snprintf(v, sizeof v, "< %s >", g_set.desc_per_draw ? "Per draw" : "Shared"); }
+        else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
         else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
         else if (r == ROW_COPIES) { label = "Copies"; snprintf(v, sizeof v, "< %s >", g_set.copies ? "Through VRAM" : "From images"); }
         else if (r == ROW_FPS) { label = "Frame counter"; snprintf(v, sizeof v, "< %s >", g_set.show_fps ? "On" : "Off"); }
@@ -265,10 +272,10 @@ u32 port_menu_input(u64 held) {
             msr_receipt("menu: graphics thread %s", g_set.gxthread ? "off" : "on");
             g_dirty = 1;
         }
-        if ((dx || (down & HidNpadButton_A)) && g_row == ROW_RATE) {
-            g_set.fps60 = !g_set.fps60;
-            fps_apply();
-            msr_receipt("menu: frame rate %s", g_set.fps60 ? "60" : "30");
+        if ((dx || (down & HidNpadButton_A)) && (g_row == ROW_DESC || g_row == ROW_STATE)) {
+            if (g_row == ROW_DESC) g_set.desc_per_draw = !g_set.desc_per_draw; else g_set.state_every = !g_set.state_every;
+            dkr_set_draw_opts(!g_set.desc_per_draw, !g_set.state_every);
+            msr_receipt("menu: texture bindings %s, state uploads %s", g_set.desc_per_draw ? "per draw" : "shared", g_set.state_every ? "every draw" : "on change");
             g_dirty = 1;
         }
         if (dx && g_row == ROW_SCALE) {

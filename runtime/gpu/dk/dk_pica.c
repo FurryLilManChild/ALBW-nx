@@ -219,6 +219,38 @@ static u32 vram_version(u32 a, u32 n) {
 // two); 2 Lean, as 1 without invalidating the L2 cache. g_clean: nothing recorded since a barrier.
 static int g_sync_mode, g_clean;
 static unsigned g_barriers_asked, g_barriers_done;
+// ---- switch-test6: per-draw cost --------------------------------------------------------------
+// Every draw cost about 80 us of GPU time in every scene (title, house, overworld), whatever it
+// drew: overhead, not pixels. Two suspects, each behind a port menu switch:
+//  - texture bindings: each draw wrote 4 image and 4 sampler descriptors into the dynamic area and
+//    bound a new descriptor pool (likely a texture header cache flush and a wait for idle per draw).
+//    Shared: one pool for the whole run, descriptors written once per distinct content (an image or
+//    sampler descriptor is found by its bytes, so a slot is never rewritten while the GPU may read
+//    it), bound once per command list; a draw only binds texture handles.
+//  - state uploads: each draw pushed 3.7 KB of uniforms and re-bound every state object. On change:
+//    pushed and bound only when different from the last draw's (in this command list).
+static volatile int g_desc_shared = 1, g_state_cache = 1;
+void dkr_set_draw_opts(int shared_desc, int state_cache) { g_desc_shared = shared_desc; g_state_cache = state_cache; }
+#define DESC_N 4096
+static DkMemBlock g_desc_mem;
+static u32 g_desc_img_n, g_desc_smp_n;
+static u64 g_desc_img_hash[DESC_N], g_desc_smp_hash[DESC_N];
+static int g_desc_bound;      // the shared pool is bound in this command list
+static int g_desc_reset;      // the pool was reset: invalidate the GPU's descriptor caches first
+static int g_desc_inval;      // new slots were written: invalidate before the next texture bind
+static int g_state_valid;     // the cached state below matches what this command list last bound
+static unsigned g_desc_written, g_state_pushes_skipped, g_state_binds_skipped;
+static u64 hash_bytes(const void* p, size_t n) {
+    const u8* b = (const u8*)p;
+    u64 h = 0xCBF29CE484222325ull;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
+    return h ? h : 1;
+}
+static void draw_state_forget(void) { g_desc_bound = 0; g_state_valid = 0; }
+void dkr_draw_stats(unsigned* desc_written, unsigned* push_skipped, unsigned* bind_skipped) {
+    *desc_written = g_desc_written; *push_skipped = g_state_pushes_skipped; *bind_skipped = g_state_binds_skipped;
+    g_desc_written = g_state_pushes_skipped = g_state_binds_skipped = 0;
+}
 #define GPU_WORK() (g_clean = 0)
 static void gpu_barrier(void) {
     g_barriers_asked++;
@@ -314,6 +346,7 @@ static void kernel(int k, const u32 q[16], u32 n, const DkImage* src, const DkIm
         dkSamplerDescriptorInitialize(sd, &smp);
         dkCmdBufBindImageDescriptorSet(g_cmd, g_dyn_gpu + doff, 2);
         dkCmdBufBindSamplerDescriptorSet(g_cmd, g_dyn_gpu + doff + 2 * sizeof(DkImageDescriptor), 1);
+        g_desc_bound = 0;   // the draws' shared pool must be bound again
         if (src) {
             DkResHandle th = dkMakeTextureHandle(0, 0);
             dkCmdBufBindTextures(g_cmd, DkStage_Compute, 0, &th, 1);
@@ -844,6 +877,7 @@ static void flush(int wait) {
     g_draws_since_flush = 0;
     g_flushes++;
     g_bound_color = g_bound_depth = 0;   // bindings do not carry over a new command list
+    draw_state_forget();
     g_ts_seg = TS_START;
     ts_mark(TS_NONE);   // the GPU reaching this list: the time since the last one was not the game's
     ts_collect();
@@ -987,9 +1021,12 @@ static int dk_draw(int indexed) {
         memcpy(g_dyn_cpu + po + 4096 * 4, g_pica.vs.swizzle, 128 * 4);
         g_program_addr = g_dyn_gpu + po;
     }
-    u32 doff = dyn_alloc(4 * sizeof(DkImageDescriptor) + 4 * sizeof(DkSamplerDescriptor), 64);
-    DkImageDescriptor* idesc = (DkImageDescriptor*)(g_dyn_cpu + doff);
-    DkSamplerDescriptor* sdesc = (DkSamplerDescriptor*)(g_dyn_cpu + doff + 4 * sizeof(DkImageDescriptor));
+    int shared = g_desc_shared && g_desc_mem;
+    DkImageDescriptor idesc_tmp[4];
+    DkSamplerDescriptor sdesc_tmp[4];
+    u32 doff = shared ? 0 : dyn_alloc(4 * sizeof(DkImageDescriptor) + 4 * sizeof(DkSamplerDescriptor), 64);
+    DkImageDescriptor* idesc = shared ? idesc_tmp : (DkImageDescriptor*)(g_dyn_cpu + doff);
+    DkSamplerDescriptor* sdesc = shared ? sdesc_tmp : (DkSamplerDescriptor*)(g_dyn_cpu + doff + 4 * sizeof(DkImageDescriptor));
     for (int u = 0; u < 4; u++) {
         DkImage* im = u < 3 ? tex[u] : &g_lut_img;
         DkSampler smp;
@@ -1010,6 +1047,31 @@ static int dk_draw(int indexed) {
         dkSamplerDescriptorInitialize(&sdesc[u], &smp);
     }
 
+    u32 islot[4] = {0, 1, 2, 3}, sslot[4] = {0, 1, 2, 3};
+    if (shared) {   // the shared pool: a slot per distinct descriptor
+        if (g_desc_img_n + 4 > DESC_N || g_desc_smp_n + 4 > DESC_N) {   // full: start over once the GPU is idle
+            flush(1);
+            g_desc_img_n = g_desc_smp_n = 0;
+            g_desc_reset = 1;
+        }
+        unsigned written0 = g_desc_written;
+        DkImageDescriptor* ipool = (DkImageDescriptor*)dkMemBlockGetCpuAddr(g_desc_mem);
+        DkSamplerDescriptor* spool = (DkSamplerDescriptor*)(ipool + DESC_N);
+        for (int u = 0; u < 4; u++) {
+            u64 hi = hash_bytes(&idesc[u], sizeof idesc[u]), hs = hash_bytes(&sdesc[u], sizeof sdesc[u]);
+            u32 k;
+            for (k = 0; k < g_desc_img_n && !(g_desc_img_hash[k] == hi && !memcmp(&ipool[k], &idesc[u], sizeof idesc[u])); k++) {}
+            if (k == g_desc_img_n) { ipool[k] = idesc[u]; g_desc_img_hash[k] = hi; g_desc_img_n++; g_desc_written++; }
+            islot[u] = k;
+            for (k = 0; k < g_desc_smp_n && !(g_desc_smp_hash[k] == hs && !memcmp(&spool[k], &sdesc[u], sizeof sdesc[u])); k++) {}
+            if (k == g_desc_smp_n) { spool[k] = sdesc[u]; g_desc_smp_hash[k] = hs; g_desc_smp_n++; g_desc_written++; }
+            sslot[u] = k;
+        }
+        // a slot written now: the GPU's descriptor caches may hold that line from before (review of
+        // test6), so they are invalidated before this draw's textures are bound
+        if (g_desc_written != written0) g_desc_inval = 1;
+    }
+
     // ---- phase C: commands
     ts_mark(TS_DRAW);
     if (g_bound_color != cs || g_bound_depth != ds) {
@@ -1017,6 +1079,7 @@ static int dk_draw(int indexed) {
         dkImageViewDefaults(&cv, &cs->img);
         if (ds) dkImageViewDefaults(&dv, &ds->img);
         dkCmdBufBindRenderTarget(g_cmd, &cv, ds ? &dv : NULL);
+        g_state_valid = 0;   // a new render target: viewport, scissor and the rest bound again
         g_bound_color = cs;
         g_bound_depth = ds;
     }
@@ -1038,6 +1101,7 @@ static int dk_draw(int indexed) {
             GPU_WORK();
             ds->clear_pending = 0;
         }
+        g_state_valid = 0;   // the clear bound its own scissor and color mask
     }
     DkBufExtents sb[2] = {{g_program_addr, (4096 + 128) * 4}, {g_dyn_gpu + voff, (vbytes + 3) & ~3u}};
     dkCmdBufBindStorageBuffers(g_cmd, DkStage_Vertex, 0, sb, 2);
@@ -1066,17 +1130,36 @@ static int dk_draw(int indexed) {
         vs.fixd[k] = vsrc[k].fixed;
     }
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo);
-    dkCmdBufPushConstants(g_cmd, ubo, VS_UBO_SIZE, 0, sizeof vs, &vs);
+    static u8 last_vs[sizeof vs], last_fs[0x600];
+    int cache = g_state_cache && g_state_valid;
+    if (cache && !memcmp(last_vs, &vs, sizeof vs)) g_state_pushes_skipped++;
+    else { dkCmdBufPushConstants(g_cmd, ubo, VS_UBO_SIZE, 0, sizeof vs, &vs); memcpy(last_vs, &vs, sizeof vs); }
     struct { u32 regs[352]; float depth[4]; } fs;
     memcpy(fs.regs, r + 0x80, sizeof fs.regs);
     fs.depth[0] = pica_f24(r[0x4D]); fs.depth[1] = pica_f24(r[0x4E]); fs.depth[2] = (r[0x6D] & 1) ? 0.f : 1.f; fs.depth[3] = 0;
-    dkCmdBufPushConstants(g_cmd, ubo + VS_UBO_SIZE, FS_UBO_SIZE, 0, sizeof fs, &fs);
-    DkBufExtents ub0 = {ubo, VS_UBO_SIZE}, ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE};
-    dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub0, 1);
-    dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
-    dkCmdBufBindImageDescriptorSet(g_cmd, g_dyn_gpu + doff, 4);
-    dkCmdBufBindSamplerDescriptorSet(g_cmd, g_dyn_gpu + doff + 4 * sizeof(DkImageDescriptor), 4);
-    DkResHandle th[4] = {dkMakeTextureHandle(0, 0), dkMakeTextureHandle(1, 1), dkMakeTextureHandle(2, 2), dkMakeTextureHandle(3, 3)};
+    if (cache && !memcmp(last_fs, &fs, sizeof fs)) g_state_pushes_skipped++;
+    else { dkCmdBufPushConstants(g_cmd, ubo + VS_UBO_SIZE, FS_UBO_SIZE, 0, sizeof fs, &fs); memcpy(last_fs, &fs, sizeof fs); }
+    if (!cache) {
+        DkBufExtents ub0 = {ubo, VS_UBO_SIZE}, ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE};
+        dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub0, 1);
+        dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
+    }
+    if (shared) {
+        if (g_desc_reset) { g_desc_reset = 0; g_desc_bound = 0; g_desc_inval = 1; }
+        if (g_desc_inval) { dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors); g_desc_inval = 0; }
+        if (!g_desc_bound) {
+            DkGpuAddr pool = dkMemBlockGetGpuAddr(g_desc_mem);
+            dkCmdBufBindImageDescriptorSet(g_cmd, pool, DESC_N);
+            dkCmdBufBindSamplerDescriptorSet(g_cmd, pool + DESC_N * sizeof(DkImageDescriptor), DESC_N);
+            g_desc_bound = 1;
+        }
+    } else {
+        dkCmdBufBindImageDescriptorSet(g_cmd, g_dyn_gpu + doff, 4);
+        dkCmdBufBindSamplerDescriptorSet(g_cmd, g_dyn_gpu + doff + 4 * sizeof(DkImageDescriptor), 4);
+        g_desc_bound = 0;
+    }
+    DkResHandle th[4];
+    for (int u = 0; u < 4; u++) th[u] = dkMakeTextureHandle(islot[u], sslot[u]);
     dkCmdBufBindTextures(g_cmd, DkStage_Fragment, 0, th, 4);
 
     DkRasterizerState rs;
@@ -1084,13 +1167,13 @@ static int dk_draw(int indexed) {
     rs.frontFace = DkFrontFace_CCW;
     u32 cull = r[0x40] & 3;
     rs.cullMode = cull == 1 ? DkFace_Front : cull == 2 ? DkFace_Back : DkFace_None;
-    dkCmdBufBindRasterizerState(g_cmd, &rs);
+    { static DkRasterizerState last; if (cache && !memcmp(&last, &rs, sizeof rs)) g_state_binds_skipped++; else { dkCmdBufBindRasterizerState(g_cmd, &rs); last = rs; } }
     DkColorState cst;
     dkColorStateDefaults(&cst);
     int blend = (r[0x100] >> 8) & 1;
     cst.blendEnableMask = blend ? 1 : 0;
     cst.logicOp = blend ? DkLogicOp_Copy : logic_op(r[0x102]);
-    dkCmdBufBindColorState(g_cmd, &cst);
+    { static DkColorState last; if (cache && !memcmp(&last, &cst, sizeof cst)) g_state_binds_skipped++; else { dkCmdBufBindColorState(g_cmd, &cst); last = cst; } }
     DkBlendState bs;
     dkBlendStateDefaults(&bs);
     u32 bf = r[0x101];
@@ -1100,14 +1183,14 @@ static int dk_draw(int indexed) {
     bs.dstColorBlendFactor = blend_factor(bf >> 20);
     bs.srcAlphaBlendFactor = blend_factor(bf >> 24);
     bs.dstAlphaBlendFactor = blend_factor(bf >> 28);
-    dkCmdBufBindBlendStates(g_cmd, 0, &bs, 1);
+    { static DkBlendState last; if (cache && !memcmp(&last, &bs, sizeof bs)) g_state_binds_skipped++; else { dkCmdBufBindBlendStates(g_cmd, 0, &bs, 1); last = bs; } }
     u32 kc = r[0x103];
-    dkCmdBufSetBlendConst(g_cmd, (kc & 0xFF) / 255.f, ((kc >> 8) & 0xFF) / 255.f, ((kc >> 16) & 0xFF) / 255.f, (kc >> 24) / 255.f);
+    { static u32 last; if (cache && last == kc) g_state_binds_skipped++; else { dkCmdBufSetBlendConst(g_cmd, (kc & 0xFF) / 255.f, ((kc >> 8) & 0xFF) / 255.f, ((kc >> 16) & 0xFF) / 255.f, (kc >> 24) / 255.f); last = kc; } }
     u32 dm = r[0x107];
     DkColorWriteState cw;
     dkColorWriteStateDefaults(&cw);
     dkColorWriteStateSetMask(&cw, 0, r[0x113] ? ((dm >> 8) & 0xF) : 0);
-    dkCmdBufBindColorWriteState(g_cmd, &cw);
+    { static DkColorWriteState last; if (cache && !memcmp(&last, &cw, sizeof cw)) g_state_binds_skipped++; else { dkCmdBufBindColorWriteState(g_cmd, &cw); last = cw; } }
     DkDepthStencilState dss;
     dkDepthStencilStateDefaults(&dss);
     dss.depthTestEnable = ds != 0;
@@ -1119,7 +1202,7 @@ static int dk_draw(int indexed) {
     dss.stencilFrontFailOp = dss.stencilBackFailOp = stencil_op(so);
     dss.stencilFrontDepthFailOp = dss.stencilBackDepthFailOp = stencil_op(so >> 4);
     dss.stencilFrontPassOp = dss.stencilBackPassOp = stencil_op(so >> 8);
-    dkCmdBufBindDepthStencilState(g_cmd, &dss);
+    { static DkDepthStencilState last; if (cache && !memcmp(&last, &dss, sizeof dss)) g_state_binds_skipped++; else { dkCmdBufBindDepthStencilState(g_cmd, &dss); last = dss; } }
     if (dss.stencilTestEnable)
         dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, r[0x115] ? (u8)(st >> 8) : 0, (u8)(st >> 16), (u8)(st >> 24));
     float vw = pica_f24(r[0x41]), vh = pica_f24(r[0x43]);
@@ -1137,7 +1220,7 @@ static int dk_draw(int indexed) {
         float f = cs->sw / (float)W;
         vp.x *= f; vp.y *= f; vp.width *= f; vp.height *= f;
     }
-    dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
+    { static DkViewport last; if (cache && !memcmp(&last, &vp, sizeof vp)) g_state_binds_skipped++; else { dkCmdBufSetViewports(g_cmd, 0, &vp, 1); last = vp; } }
     DkScissor sc = {0, 0, cs->sw, cs->sh};
     if (r[0x65] & 3) {
         u32 x0 = r[0x66] & 0x3FF, y0 = (r[0x66] >> 16) & 0x3FF, x1 = r[0x67] & 0x3FF, y1 = (r[0x67] >> 16) & 0x3FF;
@@ -1148,8 +1231,8 @@ static int dk_draw(int indexed) {
             sc.width = (e0x * cs->sw + W - 1) / W - sc.x; sc.height = (e0y * cs->sh + H - 1) / H - sc.y;
         }
     }
-    dkCmdBufSetScissors(g_cmd, 0, &sc, 1);
-    dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, sh, 2);
+    { static DkScissor last; if (cache && !memcmp(&last, &sc, sizeof sc)) g_state_binds_skipped++; else { dkCmdBufSetScissors(g_cmd, 0, &sc, 1); last = sc; } }
+    { static DkShader const* last[2]; if (cache && last[0] == sh[0] && last[1] == sh[1]) g_state_binds_skipped++; else { dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, sh, 2); last[0] = sh[0]; last[1] = sh[1]; } }
     u32 mode = (r[0x25E] >> 8) & 3;
     DkPrimitive prim = mode == 1 ? DkPrimitive_TriangleStrip : mode == 2 ? DkPrimitive_TriangleFan : DkPrimitive_Triangles;
     if (indexed) {
@@ -1158,6 +1241,7 @@ static int dk_draw(int indexed) {
         GPU_WORK();
     } else dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0);
     GPU_WORK();
+    g_state_valid = 1;   // what this list has bound is now known (state uploads: on change)
     if (r[0x113] && ((dm >> 8) & 0xF)) cs->gpu_dirty = 1;
     if (++g_draws_since_flush >= 256) flush(0);
     return 1;
@@ -2047,6 +2131,9 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     dkMemBlockMakerDefaults(&mm, dev, 0x2000);
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     g_ubo = dkMemBlockCreate(&mm);
+    dkMemBlockMakerDefaults(&mm, dev, (DESC_N * (sizeof(DkImageDescriptor) + sizeof(DkSamplerDescriptor)) + 0xFFF) & ~0xFFFu);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_desc_mem = dkMemBlockCreate(&mm);
 
     dkMemBlockMakerDefaults(&mm, dev, IMG_SIZE);
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
@@ -2165,6 +2252,7 @@ void dkr_selftest(const u8* rec, size_t size, const char* png_path) {
         fs.depth[0] = -1.f; fs.depth[1] = 0.f; fs.depth[2] = wbuf ? 1.f : 0.f; fs.depth[3] = 0.f;
         dyn_reserve(64 * 1024);
         DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo);
+        draw_state_forget();
         dkCmdBufPushConstants(g_cmd, ubo + VS_UBO_SIZE, FS_UBO_SIZE, 0, sizeof fs, &fs);
         DkBufExtents ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE};
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);

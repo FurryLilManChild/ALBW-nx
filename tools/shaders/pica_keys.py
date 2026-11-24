@@ -54,3 +54,30 @@ def vs_key(program, swizzle, entry, mask, total, maps):
     for m in maps:
         h = fnv(h, m)
     return h
+
+
+FS_LIGHT_FIRST = 30
+
+
+def fs_norm(vals):
+    """vals: the 45 key register values in k_fs_regs order (already masked, lighting zeroed when
+    unlit). Leaves out the settings of lights the shader never reads, as fs_values does (switch-test6)."""
+    v = list(vals)
+    if any(v[FS_LIGHT_FIRST:]):
+        count = (v[FS_LIGHT_FIRST] & 7) + 1
+        perm = v[FS_LIGHT_FIRST + 6]
+        used = 0
+        for slot in range(count):
+            used |= 1 << ((perm >> (4 * slot)) & 7)
+        v[FS_LIGHT_FIRST + 6] = perm if count >= 8 else perm & ((1 << (4 * count)) - 1)
+        for i in range(8):
+            if not (used >> i) & 1:
+                v[FS_LIGHT_FIRST + 7 + i] = 0
+    return v
+
+
+def fs_key(vals, wbuf):
+    h = 0x84222325CBF29CE4
+    for x in list(vals) + [wbuf]:
+        h = fnv(h, x)
+    return h & ~(1 << 63)

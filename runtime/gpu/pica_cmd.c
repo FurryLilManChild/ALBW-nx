@@ -409,6 +409,17 @@ static void fs_values(u32* v) {
     for (u32 k = 0; k < FS_NREGS; k++)
         v[k] = (k >= FS_LIGHT_FIRST && !lit) ? 0 : r[k_fs_regs[k][0]] & k_fs_regs[k][1];
     v[FS_NREGS] = (r[0x6D] & 1) ? 0 : 1;   // w-buffer
+    if (lit) {
+        // switch-test6: settings of lights the shader never reads (pica_fsh.glsl reads light
+        // number (0x1D9 >> 4*slot) & 7 for slot < count only) are left out of the key, so a torch
+        // switching an unused light's setting does not make a new shader. 73 of the 174 new
+        // shaders in run008 were such variants of pack shaders. tools/shaders/pica_keys.py fs_norm
+        // does the same.
+        u32 count = (v[FS_LIGHT_FIRST] & 7) + 1, perm = v[FS_LIGHT_FIRST + 6], used = 0;
+        for (u32 slot = 0; slot < count; slot++) used |= 1u << ((perm >> (4 * slot)) & 7);
+        v[FS_LIGHT_FIRST + 6] = count >= 8 ? perm : perm & ((1u << (4 * count)) - 1);
+        for (u32 i = 0; i < 8; i++) if (!(used >> i & 1)) v[FS_LIGHT_FIRST + 7 + i] = 0;
+    }
 }
 
 // The same records as pica_vs_dump / pica_fs_dump, built in memory (malloc'd; the caller frees),
