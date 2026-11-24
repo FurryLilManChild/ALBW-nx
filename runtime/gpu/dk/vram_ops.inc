@@ -354,8 +354,11 @@ void k_screen(uint gid) {
     else if (fmt == 1u) { r = ld8(p + 2u); g = ld8(p + 1u); b = ld8(p); }
     else {
         uint hh = ld16(p);
-        if (fmt == 3u) { r = ((hh >> 11u) & 31u) << 3u; g = ((hh >> 5u) & 63u) << 2u; b = (hh & 31u) << 3u; }
-        else if (fmt == 2u) { r = ((hh >> 11u) & 31u) << 3u; g = ((hh >> 6u) & 31u) << 3u; b = ((hh >> 1u) & 31u) << 3u; }
+        // LCD framebuffer formats (GSP): 2 RGB565, 3 RGB5A1. Before switch-test8 these two were
+        // swapped (the render target numbering, where 2 is RGB5A1 and 3 RGB565): ALBW shows RGB565,
+        // and reading it as RGB5A1 put green's low bit into blue, the blue squiggles over everything.
+        if (fmt == 2u) { r = ((hh >> 11u) & 31u) << 3u; g = ((hh >> 5u) & 63u) << 2u; b = (hh & 31u) << 3u; }
+        else if (fmt == 3u) { r = ((hh >> 11u) & 31u) << 3u; g = ((hh >> 6u) & 31u) << 3u; b = ((hh >> 1u) & 31u) << 3u; }
         else { r = (hh >> 12u) << 4u; g = ((hh >> 8u) & 15u) << 4u; b = ((hh >> 4u) & 15u) << 4u; }
     }
     uint row = q[1].y != 0u ? H - 1u - y : y;

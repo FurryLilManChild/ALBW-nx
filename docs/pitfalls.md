@@ -23,3 +23,14 @@ MSR-nx's list (in that repo's docs/pitfalls.md) applies here too. New ones:
 - The probe kept GX work on the game's thread while the Switch build runs it on its own core, so
   a hang that only happens with the graphics thread on reached the owner. Run the probe in the
   Switch's mode (MSR_GXASYNC=1) before a Switch test.
+
+## LCD framebuffer formats are not render target formats (switch-test8)
+
+The 3DS numbers pixel formats two ways. Render targets (PICA register 0x117) and GX transfer inputs
+read 2 as RGB5A1 and 3 as RGB565; LCD framebuffers (GSP framebuffer info) and display transfer
+outputs read 2 as RGB565 and 3 as RGB5A1. The screen output (vram_ops.inc k_screen, main_nx.c
+convert_screen) used the render target numbering, so ALBW's RGB565 screens were read as RGB5A1:
+blue squiggles and a purple cast over both screens from the first boot on. Frame captures did not
+show it, because they record VRAM before this last step. Lesson: when the picture on the Switch is
+wrong and a capture of the same moment is right, look at the screen output path first, and compare
+the saved Switch output pictures (t###_screen.png) with the capture.

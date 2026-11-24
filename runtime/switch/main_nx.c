@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test7"
+#define MSR_VERSION "0.0.1 test8"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -305,8 +305,9 @@ static void convert_screen(int screen, u32* out, int flip) {
             switch (fmt) {
             case 0: r = p[3]; g = p[2]; b = p[1]; break;
             case 1: r = p[2]; g = p[1]; b = p[0]; break;
-            case 3: r = ((h >> 11) & 31) << 3; g = ((h >> 5) & 63) << 2; b = (h & 31) << 3; break;
-            case 2: r = ((h >> 11) & 31) << 3; g = ((h >> 6) & 31) << 3; b = ((h >> 1) & 31) << 3; break;
+            // LCD framebuffer formats: 2 RGB565, 3 RGB5A1 (swapped before switch-test8, see vram_ops.inc k_screen)
+            case 2: r = ((h >> 11) & 31) << 3; g = ((h >> 5) & 63) << 2; b = (h & 31) << 3; break;
+            case 3: r = ((h >> 11) & 31) << 3; g = ((h >> 6) & 31) << 3; b = ((h >> 1) & 31) << 3; break;
             default: r = (h >> 12) << 4; g = ((h >> 8) & 15) << 4; b = ((h >> 4) & 15) << 4; break;
             }
             // Rows go in bottom to top: the device uses OriginLowerLeft (the PICA's convention), so
@@ -837,6 +838,11 @@ int main(int argc, char** argv) {
 
     g_main_cpu = msr_boot(DIR);
     if (!g_main_cpu) {
+        // switch-test8: say so instead of dropping back to the home menu without a word
+        ErrorApplicationConfig ec;
+        errorApplicationCreate(&ec, "albw-nx could not start. Please launch it again.",
+                               "albw-nx could not start (the details are in switchlogs, receipt.txt). Launching it again usually works.");
+        errorApplicationShow(&ec);
         msr_log_close();
         appletUnlockExit();
         return 1;

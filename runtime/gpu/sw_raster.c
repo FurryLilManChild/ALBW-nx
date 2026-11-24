@@ -512,6 +512,11 @@ unsigned msr_skipped_triangles;
 
 void pica_draw_triangles(const PicaVertex* v, unsigned count) {
     if (!msr_draw_this_frame) { msr_skipped_triangles += count / 3; return; }
+    {   // MSR_SKIPBLEND=hex (probe debugging): leave out draws with that blend function (0x101)
+        static long skip = -2;
+        if (skip == -2) { const char* e = getenv("MSR_SKIPBLEND"); skip = e ? (long)strtoul(e, 0, 16) : -1; }
+        if (skip >= 0 && (g_pica.reg[0x100] >> 8 & 1) && g_pica.reg[0x101] == (u32)skip) return;
+    }
     static unsigned logged;
     unsigned f0 = g_st_frag, a0 = g_st_alpha, d0 = g_st_depth, w0 = g_st_written;
     void draw_body(const PicaVertex* v, unsigned count);
@@ -530,7 +535,7 @@ void pica_draw_triangles(const PicaVertex* v, unsigned count) {
                 r[0xC8], r[0xC9], r[0xCA], r[0xCB], r[0xD0], r[0xD1], r[0xD2], r[0xD3]);
         msr_log("raster:   depth scale %g offset %g map %u depthreg %08X stencil %08X v0 z/w %g w %g", pica_f24(r[0x4D]), pica_f24(r[0x4E]),
                 r[0x6D] & 1, r[0x107], r[0x105], v[0].pos.z / v[0].pos.w, v[0].pos.w);
-        if (count / 3 <= 2) {
+        if (count / 3 <= 2 || getenv("MSR_DRAWLOG_FULL")) {
             msr_log("raster:   tev %08X %08X %08X %08X | %08X %08X %08X %08X | %08X %08X %08X %08X | %08X %08X %08X %08X | %08X %08X %08X %08X | %08X %08X %08X %08X buf %08X %08X",
                 r[0xC0], r[0xC1], r[0xC2], r[0xC3], r[0xC8], r[0xC9], r[0xCA], r[0xCB], r[0xD0], r[0xD1], r[0xD2], r[0xD3],
                 r[0xD8], r[0xD9], r[0xDA], r[0xDB], r[0xF0], r[0xF1], r[0xF2], r[0xF3], r[0xF8], r[0xF9], r[0xFA], r[0xFB], r[0xE0], r[0xFD]);

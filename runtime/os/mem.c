@@ -27,10 +27,16 @@ static int g_region_count;
 
 int msr_mem_init(void) {
 #if defined(__SWITCH__)
-    virtmemLock();
-    g_mem = (u8*)virtmemFindStack(NX_WINDOW, 0x10000);
-    if (g_mem) virtmemAddReservation(g_mem, NX_WINDOW);
-    virtmemUnlock();
+    // switch-test8: the search picks random spots in the stack region and sometimes found none
+    // (the port quit to the home menu now and then at launch, run007). Asked again a few times.
+    for (int attempt = 0; attempt < 16 && !g_mem; attempt++) {
+        virtmemLock();
+        g_mem = (u8*)virtmemFindStack(NX_WINDOW, 0x10000);
+        if (g_mem) virtmemAddReservation(g_mem, NX_WINDOW);
+        virtmemUnlock();
+        if (!g_mem) svcSleepThread(10000000);
+        else if (attempt) msr_receipt("memory: guest window reserved on try %d", attempt + 1);
+    }
 #elif defined(_WIN32)
     g_mem = (u8*)VirtualAlloc(NULL, (SIZE_T)1 << 32, MEM_RESERVE, PAGE_NOACCESS);
 #else
