@@ -2,6 +2,19 @@
 
 Newest first.
 
+## 2026-11-24: first probe runs
+
+- Run 1: stopped at once, a call to 0x5EDF44: ALBW's start-up code walks a self-relative init
+  array (0x6FD2C0 to 0x6FE5F8, 1,230 constructors). discover.py now finds such tables; 24,524
+  functions, 91.2% of text covered (was 74.1%).
+- Run 2: about 1,000 constructors ran, then "lost control" at 0x100AB9: an ARM-to-Thumb veneer
+  (`add ip, pc, #1; bx ip` at 0x100AB0) into a Thumb `bx lr`. decode.py now treats that veneer
+  form as a code pointer; discover.py accepts Thumb pointers from code literal pools without
+  the push-lr test.
+- Instruction checker: failures in the first pass were the checker's own (loads at FFFFFFFx that
+  wrap in Unicorn only) and Thumb-2 bytes taken as code; both fixed (the ARM11 has no Thumb-2).
+- Generator units now cover fixed 128 KB address ranges and are rewritten only when they change.
+
 ## 2026-11-24: kickoff
 
 - Dump: decrypted USA cartridge, `Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).3ds`,

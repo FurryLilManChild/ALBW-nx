@@ -8,6 +8,7 @@ switches. Output is split into units of about 5 MB for the compiler.
 Usage: python3 generate.py <extract dir> <functions.csv> <out dir> [extra_entries.txt]
 """
 import collections
+import re
 import os
 import sys
 
@@ -17,6 +18,16 @@ import emit  # noqa: E402
 import regs  # noqa: E402
 
 UNIT_BYTES = 5 * 1024 * 1024
+UNIT_SPAN = 0x20000   # text bytes per generated unit
+
+
+def write_if_changed(path, text):
+    try:
+        if open(path).read() == text:
+            return
+    except OSError:
+        pass
+    open(path, 'w').write(text)
 
 
 def fname(addr):
@@ -235,17 +246,26 @@ def main():
         if not unit:
             return
         path = os.path.join(out_dir, 'unit_%03d.c' % n_units)
-        open(path, 'w').write('#include "functions.h"\n' + '\n'.join(unit) + '\n')
-        n_units += 1
+        body = '\n'.join(unit)
+        # Each unit declares only the functions it names, so a new function elsewhere does not
+        # change it; and it is rewritten only when its text changed (keeps its object up to date).
+        names = sorted(set(re.findall(r'\bF_[0-9A-F]{8}\b', body)))
+        text = '#include "msr_cpu.h"\n' + ''.join('void %s(Cpu* __restrict c);\n' % n for n in names) + body + '\n'
+        write_if_changed(path, text)
         unit, size = [], 0
 
+    # Units cover fixed address ranges (UNIT_SPAN bytes of text each), so a function found later
+    # changes only the unit it falls in and an incremental build recompiles just that one.
+    # Units are named by their range, not by a running count.
+    cur_bin = None
     for a in sorted(prog.functions):
-        lines = gen_function(prog, prog.functions[a], stats, problems)
-        text = '\n'.join(lines)
-        unit.append(text)
-        size += len(text)
-        if size >= UNIT_BYTES:
+        b = (a - decode.TEXT_BASE) // UNIT_SPAN
+        if b != cur_bin:
             flush()
+            cur_bin = b
+            n_units = b
+        lines = gen_function(prog, prog.functions[a], stats, problems)
+        unit.append('\n'.join(lines))
     flush()
     # Function table for the runtime: sorted addresses (bit 0 = Thumb) and pointers.
     tab = ['#include "functions.h"', 'const unsigned msr_fn_count = %d;' % len(prog.functions),

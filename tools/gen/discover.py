@@ -56,6 +56,30 @@ def main():
             parts = line.split()
             if parts:
                 add(int(parts[0], 16), len(parts) > 1 and parts[1] == 'thumb', 'seed')
+    # The init array: ALBW's start-up code (0x100924) walks a table of self-relative offsets
+    # (entry = word + its own address) and calls each one. No absolute pointer names those
+    # constructors, so they are found here: every run of 16+ words in rodata/data whose
+    # self-relative value lands on decodable code in text.
+    ro_hi = data_hi
+    addr = ro_lo
+    rel_found = 0
+    while addr < ro_hi - 3:
+        run = []
+        a = addr
+        while a < ro_hi - 3:
+            v = (struct.unpack_from('<I', code, a - entry)[0] + a) & 0xFFFFFFFF
+            if not (entry <= v < text_end) or v & 3 or prog.decode_one(v, False) is None:
+                break
+            run.append(v)
+            a += 4
+        if len(run) >= 16:
+            for v in run:
+                if add(v, False, 'init array'):
+                    rel_found += 1
+            addr = a
+        else:
+            addr += 4
+    print('init array (self-relative) entries: %d' % rel_found)
     rounds = 0
     while True:
         rounds += 1
@@ -89,7 +113,10 @@ def main():
                 continue
             if not thumb and v & 3:
                 continue
-            if thumb:
+            # A Thumb pointer (bit 0 set) in code's own literal pool is strong evidence on its
+            # own (ALBW passes a lone `bx lr` at 0x100AB8 that way). From rodata/data, where any
+            # odd word can look like one, a frame-saving start is required as well.
+            if thumb and why != 'literal':
                 ins = prog.decode_one(t, True)
                 if not (ins and ins.id == A.ARM_INS_PUSH and 'lr' in ins.op_str):
                     continue

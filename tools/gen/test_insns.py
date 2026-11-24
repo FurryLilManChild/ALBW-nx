@@ -178,7 +178,7 @@ def run_case(lib, k, ins, state, mem_c, uc):
     # An access that runs past the top of the address space wraps to 0 in Unicorn but not in the
     # C side's flat window (random register values like FFFFFFFF used as a base). The 3DS faults
     # there anyway, so such a case says nothing about the translation: skip it.
-    if not fault and any(a + sz > (1 << 32) or a + sz < a for a, sz in reads + writes):
+    if not fault and any(a + sz > (1 << 32) or a >= 0xFFFF0000 for a, sz in reads + writes):
         for a, sz in writes:
             if a + sz <= (1 << 32):
                 uc.mem_write(a, before.get(a, bytes(sz)))

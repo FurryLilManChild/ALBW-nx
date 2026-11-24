@@ -273,6 +273,13 @@ class Program:
                     if TEXT_BASE <= la <= TEXT_BASE + len(self.code) - 4:
                         lit[ops[0].reg] = self.word(la)
                     continue
+                # ARM-to-Thumb veneer: `add ip, pc, #1; bx ip` (ALBW 0x100AB0) names the Thumb code
+                # right after it, with no literal at all.
+                if (not ins.thumb and ins.id == A.ARM_INS_ADD and len(ops) == 3 and plain and
+                        ops[1].type == A.ARM_OP_REG and ops[1].reg == A.ARM_REG_PC and ops[2].type == A.ARM_OP_IMM):
+                    t = (a + 8 + ops[2].imm) & 0xFFFFFFFF
+                    if t & 1 and self.in_text(t & ~1):
+                        found.add(t)
                 if ins.id == A.ARM_INS_ADD and len(ops) in (2, 3) and ops[0].type == A.ARM_OP_REG and plain:
                     regs = [o.reg for o in ops[1:] if o.type == A.ARM_OP_REG]
                     if A.ARM_REG_PC in regs and len(regs) == len(ops) - 1:

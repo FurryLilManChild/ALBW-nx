@@ -6,3 +6,9 @@ MSR-nx's list (in that repo's docs/pitfalls.md) applies here too. New ones:
   stopped on the first one (0x10C6B4 is a different instruction in ALBW). Game-specific patches,
   title IDs, user names, SD paths and pixel-based screen checks all had to be found and cleared.
   Grep the copied runtime and tools for the old game's addresses and names before the first build.
+- Discovery tuned for one game misses another game's conventions: ALBW's 1,230 constructors sit
+  in a self-relative init array, its veneers name Thumb code with `add ip, pc, #1`, and it passes
+  a lone Thumb `bx lr` as a callback. Each stopped the probe as "unknown call" or "lost control".
+- Generated units split by size, numbered in order: one new function shifted every later unit,
+  so every discovery fix recompiled the whole game (15 minutes on 2 cores). Units now cover fixed
+  address ranges, declare only what they call and are rewritten only when they change.
