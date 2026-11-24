@@ -11,6 +11,7 @@
 void dkr_set_sync_mode(int m);   // gpu/dk/dk_pica.c
 void dkr_set_pacing(int on);     // gpu/dk/dk_pica.c
 void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c
+void fp_set_enabled(int on);   // gpu/frame_plan.c
 void dkr_set_img_path(int on);    // gpu/dk/dk_pica.c
 void dkr_set_scale(int halves);   // gpu/dk/dk_pica.c
 extern volatile u32 msr_frame_limit_ms;   // os/sched.c
@@ -50,7 +51,7 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_COPIES, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_COPIES, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
 
 // ---- clocks -----------------------------------------------------------------------------------------
 // The clocks the system had when the port first changed one, put back when the port exits.
@@ -105,7 +106,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw=%d\nstateevery=%d\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw=%d\nstateevery=%d\nnoskip=%d\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -137,6 +138,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
             else if (sscanf(line, "descperdraw=%d", &v) == 1) g_set.desc_per_draw = v != 0;
             else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
+            else if (sscanf(line, "noskip=%d", &v) == 1) g_set.noskip = v != 0;
             else if (sscanf(line, "bind%d=%llu", &k, &b) == 2 && k >= 0 && k < NBIND) g_set.bind[k] = b;
         }
         fclose(f);
@@ -148,6 +150,8 @@ void port_menu_init(const char* settings_path) {
     msr_receipt("menu: frame pacing %s", g_set.pacing ? "on" : "off");
     dkr_set_draw_opts(!g_set.desc_per_draw, !g_set.state_every);
     msr_receipt("menu: texture bindings %s, state uploads %s", g_set.desc_per_draw ? "per draw" : "shared", g_set.state_every ? "every draw" : "on change");
+    fp_set_enabled(!g_set.noskip);
+    msr_receipt("menu: skip unseen work %s", g_set.noskip ? "off" : "on");
     dkr_set_img_path(!g_set.copies);
     dkr_set_scale(2 + g_set.scale);
     fps_apply();
@@ -203,6 +207,7 @@ static void draw(void) {
         else if (r == ROW_PACING) { label = "Frame pacing"; snprintf(v, sizeof v, "< %s >", g_set.pacing ? "On" : "Off"); }
         else if (r == ROW_GXT) { label = "Graphics thread"; snprintf(v, sizeof v, "< %s >", g_set.gxthread ? "Off" : "On"); }
         else if (r == ROW_DESC) { label = "Texture bindings"; snprintf(v, sizeof v, "< %s >", g_set.desc_per_draw ? "Per draw" : "Shared"); }
+        else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
         else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
         else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
         else if (r == ROW_COPIES) { label = "Copies"; snprintf(v, sizeof v, "< %s >", g_set.copies ? "Through VRAM" : "From images"); }
@@ -271,6 +276,12 @@ u32 port_menu_input(u64 held) {
             g_set.gxthread = !g_set.gxthread;
             msr_gx_async = !g_set.gxthread;
             msr_receipt("menu: graphics thread %s", g_set.gxthread ? "off" : "on");
+            g_dirty = 1;
+        }
+        if ((dx || (down & HidNpadButton_A)) && g_row == ROW_SKIP) {
+            g_set.noskip = !g_set.noskip;
+            fp_set_enabled(!g_set.noskip);
+            msr_receipt("menu: skip unseen work %s", g_set.noskip ? "off" : "on");
             g_dirty = 1;
         }
         if ((dx || (down & HidNpadButton_A)) && (g_row == ROW_DESC || g_row == ROW_STATE)) {

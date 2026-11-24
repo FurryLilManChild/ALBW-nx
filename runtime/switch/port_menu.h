@@ -22,6 +22,7 @@ typedef struct {
     int pacing;        // frame pacing: 1 the game stays at most a few pictures ahead of the GPU (dk_pica.c dk_latch), 0 off
     int desc_per_draw; // texture bindings: 0 shared pool (switch-test6), 1 per draw as before
     int state_every;   // state uploads: 0 only on change (switch-test6), 1 every draw as before
+    int noskip;        // skip unseen work (gpu/frame_plan.c): 0 on, 1 off (switch-test9 flicker check)
     int copies;        // GX copies and transfers: 0 from render target images, 1 through VRAM (dk_pica.c img_source)
     u64 bind[NBIND];   // Switch button (HidNpadButton_*) for A, B, X, Y, L, R, Start, Select, Next beam
 } PortSettings;
@@ -37,7 +38,7 @@ void port_menu_init(const char* settings_path);
 u32 port_menu_input(u64 held);
 // The menu panel, PANEL_W x PANEL_H RGBA, when it changed since the last call (else 0).
 #define PANEL_W 800
-#define PANEL_H 620
+#define PANEL_H 680   // 22 rows since switch-test9
 const u32* port_menu_panel(void);
 // Where the screens go on the 1280x720 output for the current layout (w or h 0: not shown).
 typedef struct { int x, y, w, h; } Rect;

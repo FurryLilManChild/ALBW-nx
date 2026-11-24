@@ -54,7 +54,7 @@ static int enabled(void) {
     return g_enabled;
 }
 
-void fp_set_enabled(int on) { g_enabled = on; }
+void fp_set_enabled(int on) { if (g_by_position < 0) { const char* e = getenv("MSR_FPPOS"); g_by_position = e && e[0] == '1'; } g_enabled = on; }
 
 int fp_op(u32 type, u64 sig, const u32* rd, unsigned nrd, const u32* wr, unsigned nwr, int full_write) {
     unsigned i = g_nops;
