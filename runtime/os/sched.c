@@ -70,7 +70,9 @@ Cpu* sched_current_cpu(void) { return g_cur ? &g_cur->cpu : 0; }
 u32 sched_current_id(void) { return g_cur ? g_cur->id : 0; }
 
 static GThread* thread_of_handle(u32 h) {
-    if (h == 0xFFFF8001u) return g_cur;
+    // 0xFFFF8000 is the current thread (3dbrew); 0xFFFF8001 (the current process) was taken as
+    // the thread in MSR-nx and is kept so that behaviour does not change.
+    if (h == 0xFFFF8000u || h == 0xFFFF8001u) return g_cur;
     for (int k = 0; k < MAX_THREADS; k++)
         if (g_threads[k].state != T_FREE && g_threads[k].handle == h) return &g_threads[k];
     return 0;

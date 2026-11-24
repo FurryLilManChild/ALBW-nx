@@ -12,3 +12,8 @@ MSR-nx's list (in that repo's docs/pitfalls.md) applies here too. New ones:
 - Generated units split by size, numbered in order: one new function shifted every later unit,
   so every discovery fix recompiled the whole game (15 minutes on 2 cores). Units now cover fixed
   address ranges, declare only what they call and are rewritten only when they change.
+- Fixing unknown-call stops one per probe run is the slow, one-crash-at-a-time loop. After the
+  third such stop, discovery was widened in one go: code literals and vtable runs are trusted
+  (shared code, svc and CP15 barriers allowed), and every rejected literal is listed for review.
+- MSR-nx took the current-thread pseudo-handle to be 0xFFFF8001 (that is the current process);
+  ALBW uses 0xFFFF8000 and stopped. Check pseudo-handles and every stand-in against 3dbrew.

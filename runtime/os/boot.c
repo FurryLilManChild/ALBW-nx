@@ -23,6 +23,8 @@ static u8* read_file(const char* path, size_t* size) {
 
 // Loads code.bin and exheader.bin from dir, maps the address space and makes the main thread.
 // Returns the main thread's Cpu, ready for msr_run from MSR_CODE_BASE, or 0.
+u32 msr_image_bytes;   // committed by the loader (code, data, bss, stack): svc 3A reports it
+
 Cpu* msr_boot(const char* dir) {
     snprintf(msr_extract_dir, sizeof msr_extract_dir, "%s", dir);
     char path[600];
@@ -54,6 +56,7 @@ Cpu* msr_boot(const char* dir) {
     memcpy(g_mem + MSR_CODE_BASE, code, code_size);
     u32 stack_size = stack ? (stack + 0xFFF) & ~0xFFFu : 0x10000;
     msr_mem_map(MSR_STACK_TOP - stack_size, stack_size, MSR_PERM_RW, MSR_STATE_PRIVATE, "stack");
+    msr_image_bytes = (text_pages + ro_pages + data_pages) * 0x1000 + ((bss + 0xFFF) & ~0xFFFu) + stack_size;
     msr_mem_map(0x1FF80000u, 0x2000, MSR_PERM_R, MSR_STATE_SHARED, "config+shared page");
     // Config memory and the shared page, the values an Old 3DS shows (3dbrew "Configuration Memory")
     wr32(0x1FF80030u, 0);             // APPMEMTYPE: 64 MB, Old 3DS

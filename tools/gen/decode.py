@@ -192,7 +192,7 @@ class Program:
                     data.update(range(ta + 8, ta + 8 + 4 * len(targets)))
         return cov, data
 
-    def clean_function(self, t, thumb, cov):
+    def clean_function(self, t, thumb, cov, allow_svc=False, allow_shared=False):
         """True if code at t walks as a function on its own: unconditional first instruction,
         nothing shared with known functions, every path ending in a return or jump."""
         fn = Function(t, thumb)
@@ -204,7 +204,9 @@ class Program:
             return False
         ends = 0
         for a, ins in fn.insns.items():
-            if a in cov:
+            # code shared with a known function: fine when a code literal names this entry
+            # (ALBW's small constructors tail-branch into shared code, e.g. 0x11854C to 0x100948)
+            if a in cov and not allow_shared:
                 return False
             # The ARM11 (ARMv6K) has no Thumb-2: a 32-bit Thumb instruction other than bl/blx
             # means the bytes are data, not code (ALBW: push.w/add.w decoded inside a table).
@@ -217,8 +219,14 @@ class Program:
             elif kind in ('seq', 'call', 'cjump') and a + ins.size not in fn.insns and \
                     a + ins.size not in self.entries:
                 return False
-            if kind == 'stop' or ins.mnem.startswith(
-                    ('ldrbt', 'strbt', 'ldrt', 'strt', 'cdp', 'mcr', 'mrc', 'ldc', 'stc', 'svc')):
+            # the ARM11's barriers are CP15 writes (mcr p15, #0, rX, c7, c10, #4 or #5): real code
+            barrier = ins.mnem == 'mcr' and ins.op_str.startswith('p15, #0,') and ', c7, c10, #' in ins.op_str
+            if kind == 'stop' or (ins.mnem.startswith(
+                    ('ldrbt', 'strbt', 'ldrt', 'strt', 'cdp', 'mcr', 'mrc', 'ldc', 'stc')) and not barrier):
+                return False
+            # svc in a pointer target found anywhere is suspicious; a code literal naming it is
+            # trusted (ALBW's thread entry 0x10994C ends in ExitThread)
+            if ins.mnem.startswith('svc') and not allow_svc:
                 return False
         return ends > 0
 

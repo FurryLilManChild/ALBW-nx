@@ -258,7 +258,26 @@ void msr_svc(Cpu* c, u32 imm) {
     case 0x35: r[0] = 0; r[1] = 1; return;
     case 0x37: r[0] = 0; r[1] = sched_thread_id(r[1]); return;  // GetThreadId
     case 0x38: r[0] = 0; r[1] = new_handle("reslimit"); return;
-    case 0x39: case 0x3A: r[0] = 0; return;
+    case 0x39: case 0x3A: {
+        // GetResourceLimitLimitValues / CurrentValues(out s64[], reslimit, names u32[], count).
+        // The application category of an Old 3DS in 64 MB mode (3dbrew "Resource Limits"); the
+        // game sizes its heap as limit minus current commit, so zeros here gave it a 4 GB heap
+        // (albw-nx run 4). Current commit counts the loaded image plus what ControlMemory gave out.
+        extern u32 msr_image_bytes;
+        static const s64 k_limit[10] = {0x18, 0x04000000, 32, 32, 32, 8, 8, 16, 2, 0};
+        u32 out = r[0], names = r[2], n = r[3];
+        for (u32 k = 0; k < n && k < 32; k++) {
+            u32 t = rd32(names + 4 * k);
+            s64 v = 0;
+            if (imm == 0x39) v = t < 10 ? k_limit[t] : 0;
+            else if (t == 1) v = (s64)msr_image_bytes + g_heap_used + g_linear_used;
+            wr32(out + 8 * k, (u32)v);
+            wr32(out + 8 * k + 4, (u32)((u64)v >> 32));
+        }
+        msr_log("svc %02X reslimit: %u values", imm, n);
+        r[0] = 0;
+        return;
+    }
     case 0x3C:
         msr_receipt("stopped: the game called Break (reason %X)", r[0]);
         msr_fatal(c, "Break");

@@ -4,6 +4,13 @@ Newest first.
 
 ## 2026-11-24: first probe runs
 
+- Runs 3 to 8: srv, APT, ndm, cfg, fs (RomFS opened), hid, ptm, gsp (interrupt queue, shared
+  memory), dsp (firmware upload) all reached; 8 threads created. Fixes on the way: thread entry
+  ending in ExitThread (svc allowed for literal targets), resource limits (svc 39/3A now report
+  the Old 3DS application limits; values from 3dbrew as remembered, to be checked), the
+  current-thread pseudo-handle 0xFFFF8000, constructors that branch into shared code, a vtable
+  method that closes a handle (svc 0x23), a worker using the CP15 barrier.
+
 - Run 1: stopped at once, a call to 0x5EDF44: ALBW's start-up code walks a self-relative init
   array (0x6FD2C0 to 0x6FE5F8, 1,230 constructors). discover.py now finds such tables; 24,524
   functions, 91.2% of text covered (was 74.1%).

@@ -80,6 +80,7 @@ def main():
         else:
             addr += 4
     print('init array (self-relative) entries: %d' % rel_found)
+    rejected = {}
     rounds = 0
     while True:
         rounds += 1
@@ -104,12 +105,20 @@ def main():
                         la = ((a + 4) & ~3 if ins.thumb else a + 8) + o.mem.disp
                         if entry <= la <= entry + len(code) - 4:
                             cands.setdefault(prog.word(la), 'literal')
-        for addr in range(ro_lo, min(data_hi, entry + len(code)) - 3, 4):
-            cands.setdefault(struct.unpack_from('<I', code, addr - entry)[0], 'data pointer')
+        # rodata/data words; those in a run of 2+ consecutive ARM code addresses are vtable or
+        # callback table entries, trusted like code literals (ALBW's vtable at 0x6F6780 names
+        # 0x48CF50, a `mov r0, r0` start inside code another walk already covered)
+        words = [(a, struct.unpack_from('<I', code, a - entry)[0])
+                 for a in range(ro_lo, min(data_hi, entry + len(code)) - 3, 4)]
+        is_code = [entry <= v < text_end and not v & 3 for _, v in words]
+        for k, (a, v) in enumerate(words):
+            run = is_code[k] and ((k > 0 and is_code[k - 1]) or (k + 1 < len(words) and is_code[k + 1]))
+            cands.setdefault(v, 'vtable' if run else 'data pointer')
         new = 0
         for v, why in cands.items():
             t, thumb = v & ~1, bool(v & 1)
-            if not (entry <= t < text_end) or t in prog.entries or t in cov:
+            trusted = why in ('literal', 'vtable')
+            if not (entry <= t < text_end) or t in prog.entries or (t in cov and not trusted):
                 continue
             if not thumb and v & 3:
                 continue
@@ -120,13 +129,22 @@ def main():
                 ins = prog.decode_one(t, True)
                 if not (ins and ins.id == A.ARM_INS_PUSH and 'lr' in ins.op_str):
                     continue
-            if prog.clean_function(t, thumb, cov):
+            # A frame-saving start (push {..., lr}) is strong evidence too: such a target may
+            # use svc (ALBW's vtable method 0x3C9250 closes a handle with svc 0x23).
+            first = prog.decode_one(t, thumb)
+            framed = bool(first and first.id in (A.ARM_INS_PUSH, A.ARM_INS_STMDB) and 'lr' in first.op_str)
+            if prog.clean_function(t, thumb, cov, allow_svc=(trusted or framed), allow_shared=trusted):
                 add(t, thumb, why)
                 new += 1
+            elif trusted:
+                rejected[t | (1 if thumb else 0)] = why
         print('round %d: %d functions, %d new from pointers' % (rounds, len(prog.entries), new))
         if not new:
             break
 
+    rej = sorted(t for t in rejected if (t & ~1) not in prog.entries)
+    out_path.with_name('rejected_literals.txt').write_text(''.join('%08X\n' % t for t in rej))
+    print('code literals pointing into text that did not walk as a function: %d (rejected_literals.txt)' % len(rej))
     with open(out_path, 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['address', 'mode', 'found_by'])
