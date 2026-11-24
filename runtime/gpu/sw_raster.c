@@ -786,3 +786,25 @@ void pica_frame_shown(int screen, u32 left_v, u32 stride, u32 format) {
     msr_log("frame: wrote %s (%08X fmt %u: %02X %02X %02X %02X %02X %02X %02X %02X)", path, left_v, fmt,
             q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
 }
+
+// Debug (MSR_TEXDUMP): saves a texture as decoded by fetch_texel, top row first, alpha dropped.
+void pica_debug_dump_tex(u32 phys, u32 w, u32 h, u32 fmt) {
+    static u32 seen[256];
+    static unsigned n;
+    if (!getenv("MSR_TEXDUMP") || n >= 256 || !w || !h || w > 1024 || h > 1024) return;
+    for (unsigned k = 0; k < n; k++) if (seen[k] == phys) return;
+    seen[n++] = phys;
+    const u8* base = pica_ptr(phys);
+    if (!base) return;
+    u8* rgb = (u8*)malloc(w * h * 3);
+    for (u32 y = 0; y < h; y++)
+        for (u32 x = 0; x < w; x++) {
+            Color c = fetch_texel(base, fmt, w, x, y);
+            u8* d = rgb + (y * w + x) * 3;
+            d[0] = (u8)(clampf(c.r, 0, 1) * 255); d[1] = (u8)(clampf(c.g, 0, 1) * 255); d[2] = (u8)(clampf(c.b, 0, 1) * 255);
+        }
+    char path[700];
+    snprintf(path, sizeof path, "%s/tex_%08X_%ux%u_f%u.png", msr_frames_dir, phys, w, h, fmt);
+    msr_write_png(path, rgb, w, h);
+    free(rgb);
+}

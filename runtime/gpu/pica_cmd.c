@@ -393,14 +393,14 @@ static const u32 k_fs_regs[][2] = {
     {0xD8, 0x0FFF0FFF}, {0xD9, 0x00FFFFFF}, {0xDA, 0x000F000F}, {0xDC, 0x00030003},
     {0xF0, 0x0FFF0FFF}, {0xF1, 0x00FFFFFF}, {0xF2, 0x000F000F}, {0xF4, 0x00030003},
     {0xF8, 0x0FFF0FFF}, {0xF9, 0x00FFFFFF}, {0xFA, 0x000F000F}, {0xFC, 0x00030003},
-    // The lighting setup (light count and kinds, lookup-table inputs and scales: 0x1C2 to 0x1D9,
-    // 0x149 to 0x1B9) is not part of the key in albw-nx: it stays a uniform in every specialized
-    // shader. ALBW sets it per scene from its code, so with it in the key no configuration could be
-    // known ahead from the game's files (tools/shaders/extract_cmdlists.py); 0x8F and 0x1C6 above
-    // still say whether lighting runs at all.
+    // lighting (zero when lighting is off). Back in the key after switch-test2, where the light
+    // setup was left as uniforms and the scenes with lit models ran at about 1 ms of GPU time per
+    // draw (theory: the uniform lighting path is the cost; switch-test3 checks it).
+    {0x1C2, 7}, {0x1C3, ~0u}, {0x1C4, ~0u}, {0x1D0, ~0u}, {0x1D1, ~0u}, {0x1D2, ~0u}, {0x1D9, ~0u},
+    {0x149, 0xF}, {0x159, 0xF}, {0x169, 0xF}, {0x179, 0xF}, {0x189, 0xF}, {0x199, 0xF}, {0x1A9, 0xF}, {0x1B9, 0xF},
 };
 #define FS_NREGS (sizeof k_fs_regs / sizeof k_fs_regs[0])
-#define FS_LIGHT_FIRST FS_NREGS   // (no lighting registers in the key)
+#define FS_LIGHT_FIRST 30
 const char* pica_fs_dump_path;
 
 static void fs_values(u32* v) {
@@ -552,6 +552,8 @@ static void draw_inner(int indexed) {
           msr_receipt("trace: draw %u verts to %08X (%ux%u fmt %u) depth %08X, tex0 %08X %ux%u fmt %u, tex1 %08X, tex2 %08X, on %X",
                       q[0x228], q[0x11D] << 3, q[0x11E] & 0x7FF, ((q[0x11E] >> 12) & 0x3FF) + 1, (q[0x117] >> 16) & 7,
                       q[0x11C] << 3, q[0x85] << 3, q[0x82] >> 16, q[0x82] & 0x7FF, q[0x8E] & 15, q[0x95] << 3, q[0x9D] << 3, q[0x80] & 7);
+          extern void pica_debug_dump_tex(u32, u32, u32, u32);
+          if (q[0x80] & 1) pica_debug_dump_tex(q[0x85] << 3, q[0x82] >> 16, q[0x82] & 0x7FF, q[0x8E] & 15);
       } }
     if (pica_vtime < 0) pica_vtime = getenv("MSR_VTIME") ? 1 : 0;
     if (pica_vtime) vtime_draw(indexed);
