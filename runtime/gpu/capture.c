@@ -34,9 +34,46 @@ static void rec(u32 type, const void* a, u32 na, const void* b, u32 nb) {
     if (nb) fwrite(b, 1, nb, g_f);
 }
 
+// switch-test7: the end-of-frame memory dump crashed the Switch build twice (the file stopped a
+// little past 19 MB, in the first regions after VRAM). Memory now goes to the file through a bounce
+// buffer, one 64 KiB piece at a time, and a page that is not backed is written as zeros; each
+// region is logged before it is read, so a crash names the region.
+static u8* g_bounce;
+// Progress goes to its own small file, closed after every line: the Switch receipt is written out
+// about once a second, so its last lines are lost in a crash (review of test7).
+static void progress(const char* fmt, u32 a, u32 b) {
+    char path[320];
+    snprintf(path, sizeof path, "%s.progress.txt", g_path);
+    FILE* f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, fmt, a, b);
+    fputc('\n', f);
+    fclose(f);
+}
+#define BOUNCE (64u << 10)
+static void rec_mem(u32 type, const void* hdr, u32 nh, u32 base, u32 size) {
+    if (!g_f) return;
+    if (!g_bounce) g_bounce = (u8*)malloc(BOUNCE);
+    if (!g_bounce) return;
+    u32 h[2] = {type, nh + size};
+    fwrite(h, 4, 2, g_f);
+    if (nh) fwrite(hdr, 1, nh, g_f);
+    u32 holes = 0;
+    for (u32 off = 0; off < size; off += BOUNCE) {
+        u32 n = size - off < BOUNCE ? size - off : BOUNCE;
+        for (u32 p = 0; p < n; p += 0x1000) {
+            u32 a = base + off + p, m = n - p < 0x1000 ? n - p : 0x1000;
+            if (msr_mem_page_ok(a & ~0xFFFu)) memcpy(g_bounce + p, g_mem + a, m);
+            else { memset(g_bounce + p, 0, m); holes++; }
+        }
+        fwrite(g_bounce, 1, n, g_f);
+    }
+    if (holes) msr_receipt("capture: %u pages of %08X..%08X are not backed (written as zeros)", holes, base, base + size - 1);
+}
+
 static void vram_record(u32 type) {
     if (pica_sync_hook) pica_sync_hook(VRAM_BASE, VRAM_SIZE);   // the GPU's VRAM reaches guest memory
-    rec(type, g_mem + VRAM_BASE, VRAM_SIZE, 0, 0);
+    rec_mem(type, 0, 0, VRAM_BASE, VRAM_SIZE);
 }
 
 void msr_capture_request(const char* path) {
@@ -63,14 +100,19 @@ void msr_capture_latch(void) {
         msr_capture_active = 1;
         { extern int msr_draw_this_frame; msr_draw_this_frame = 1; }   // the reference renderer draws this one
         msr_receipt("capture: recording one frame");
+        progress("recording started (%u, %u)", 0, 0);
     } else if (g_state == 2) {
         u32 base[256], size[256];
         int n = msr_mem_regions(base, size, 256);
         vram_record(7);
+        msr_receipt("capture: frame recorded, writing memory (%d regions)", n);
         for (int k = 0; k < n; k++) {
             if (base[k] >= VRAM_BASE && base[k] < VRAM_BASE + VRAM_SIZE) continue;
+            msr_receipt("capture: region %08X, %u KiB", base[k], size[k] >> 10);
+            progress("region %08X, %u KiB: reading", base[k], size[k] >> 10);
             u32 hdr[2] = {base[k], size[k]};
-            rec(6, hdr, 8, g_mem + base[k], size[k]);
+            rec_mem(6, hdr, 8, base[k], size[k]);
+            progress("region %08X, %u KiB: written", base[k], size[k] >> 10);
         }
         typedef struct { u32 left, right, stride, format; unsigned swaps; } Fb;   // hle_hid_gsp.c MsrFramebuffer
         extern Fb msr_fb[2];
@@ -81,6 +123,7 @@ void msr_capture_latch(void) {
         g_state = 0;
         msr_capture_active = 0;
         msr_receipt("capture: saved %s (%ld bytes)", g_path, bytes);
+        progress("saved, %u MiB (%u)", (u32)(bytes >> 20), 0);
     }
 }
 
@@ -91,7 +134,7 @@ void msr_capture_gx(u32 id, const u32* d) {
     rec(4, w, 32, 0, 0);
     if (id == 1 && d[1] && d[1] < (64u << 20)) {
         u32 hdr[2] = {d[0], d[1]};
-        rec(5, hdr, 8, g_mem + d[0], d[1]);
+        rec_mem(5, hdr, 8, d[0], d[1]);   // through the bounce buffer too
     }
 }
 

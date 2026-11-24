@@ -116,6 +116,7 @@ void port_menu_init(const char* settings_path) {
     g_set.clock = CLOCK_STOCK;
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
+    g_set.state_every = 1;   // switch-test6 measured no gain from uploading state only on change: off by default
     memcpy(g_set.bind, k_bind_default, sizeof g_set.bind);
     FILE* f = fopen(g_path, "r");
     int found = 0;

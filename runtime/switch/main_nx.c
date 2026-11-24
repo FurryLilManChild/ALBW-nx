@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test6"
+#define MSR_VERSION "0.0.1 test7"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"

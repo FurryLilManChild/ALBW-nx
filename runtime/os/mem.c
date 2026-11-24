@@ -123,6 +123,17 @@ MsrRegion msr_mem_query(u32 addr) {
     return out;
 }
 
+// Whether a guest page is backed (frame captures read only those). On the Switch the bitmap of
+// mapped pages; elsewhere every page of a recorded region is committed.
+int msr_mem_page_ok(u32 addr) {
+#if defined(__SWITCH__)
+    return addr < NX_WINDOW && (g_mapped[addr >> 15] >> ((addr >> 12) & 7) & 1);
+#else
+    (void)addr;
+    return 1;
+#endif
+}
+
 // The regions in use (for frame captures): fills base[] and size[], returns how many.
 int msr_mem_regions(u32* base, u32* size, int max) {
     int n = 0;
