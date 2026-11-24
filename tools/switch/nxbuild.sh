@@ -5,6 +5,10 @@ export DEVKITPRO=/opt/devkitpro
 export PATH=$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH
 cd /w
 mkdir -p nxrt nxout
+# The renderer's own shaders (pica_vsh/pica_fsh.glsl, the vram_ops.inc kernels) are rebuilt every
+# time when the tools folder is mounted at /t: switch-test8 shipped with a stale dk_shaders.h, so a
+# fix in vram_ops.inc never reached the Switch.
+if [ -f /t/switch/mkshaders.py ]; then python3 /t/switch/mkshaders.py /r /w; fi
 ARCH="-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE"
 CFLAGS="-O2 $ARCH -ffunction-sections -fdata-sections -fno-strict-aliasing -ffp-contract=off -Wall -Wno-unused -Wno-format-truncation -D__SWITCH__ -I$DEVKITPRO/libnx/include -I/r/cpu -I/r/os -I/r/gpu -Inxout"
 for f in cpu/dispatch.c os/log.c os/mem.c os/svc.c os/kernel.c os/boot.c os/hle_apt.c os/hle_hid_gsp.c os/hle_fs_cfg.c os/sched.c os/hle_dsp.c os/dsp_audio.c os/audio_stretch.c gpu/pica_cmd.c gpu/pica_shader.c gpu/sw_raster.c gpu/sw_light.c gpu/frame_plan.c gpu/capture.c gpu/vsgen.c gpu/eye_reuse.c gpu/dk/dk_pica.c switch/port_menu.c switch/main_nx.c; do

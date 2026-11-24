@@ -34,3 +34,11 @@ blue squiggles and a purple cast over both screens from the first boot on. Frame
 show it, because they record VRAM before this last step. Lesson: when the picture on the Switch is
 wrong and a capture of the same moment is right, look at the screen output path first, and compare
 the saved Switch output pictures (t###_screen.png) with the capture.
+
+## A stale dk_shaders.h hides kernel fixes (switch-test8)
+
+nxbuild.sh only waited for nxout/dk_shaders.h; nothing rebuilt it, so the screen format fix in
+vram_ops.inc (k_screen) was missing from switch-test8 and the owner's test showed no change. The
+build now runs tools/switch/mkshaders.py itself whenever the tools folder is mounted at /t. Any
+change to pica_vsh.glsl, pica_fsh.glsl or vram_ops.inc must be followed by that step; before handing
+over a build, check the header's time against the sources.
