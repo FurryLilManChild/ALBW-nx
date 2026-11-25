@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test12"
+#define MSR_VERSION "0.0.1 test12b"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -960,6 +960,13 @@ int main(int argc, char** argv) {
                                 vt[0], vt[1], vt[2], vt[3], vt[4], vt[5], vt[6]);
                     msr_receipt("  render target stores by cause: %u texture reads, %u copy or transfer sources, %u overwritten nearby, %u CPU reads, %u CPU writes, %u fills, %u resets, %u other",
                                 sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[0]);
+                    {
+                        void dkr_pic_refusals(unsigned out[6]);
+                        unsigned pr[6];
+                        dkr_pic_refusals(pr);
+                        msr_receipt("  whole-screen transfers not made into pictures: %u linear input, %u no newer render target image, %u not exactly the target, %u pixel sizes differ, %u not a whole screen, %u no free slot",
+                                    pr[0], pr[1], pr[2], pr[3], pr[4], pr[5]);
+                    }
                     msr_receipt("  screen pictures (Screens %s): %u made, %u screens shown straight from one, %u stored to VRAM after all, %u dropped; %u screens from VRAM (%u of them with a picture that did not fit)",
                                 g_set.screens_vram ? "through VRAM" : "direct", ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]);
                 }
@@ -974,6 +981,20 @@ int main(int argc, char** argv) {
                     msr_receipt("  threads per 5 s: game idle %llu ms (%llu of it waiting for the graphics thread, %llu for the screen or a timer), graphics thread busy %llu ms (graphics thread %s)",
                                 (i1 - i0) / 1000000ull, (g1 - g0) / 1000000ull, ((i1 - i0) - (g1 - g0)) / 1000000ull,
                                 (b1 - b0) / 1000000ull, msr_gx_async ? "on" : "off");
+                    {   // test12b: where the CPU time goes (the emulation-versus-native table)
+                        void dkr_cpu_split(unsigned out_ms[4]);
+                        extern unsigned long long msr_ipc_ns, msr_ipc_n;
+                        static unsigned long long ipc0 = ~0ull, ipcn0;
+                        if (ipc0 == ~0ull) { ipc0 = msr_ipc_ns; ipcn0 = msr_ipc_n; }
+                        unsigned cs[4];
+                        dkr_cpu_split(cs);
+                        unsigned long long busy = (b1 - b0) / 1000000ull, known = (unsigned long long)cs[0] + cs[1] + cs[2] + cs[3];
+                        unsigned long long game = 5000ull > (i1 - i0) / 1000000ull ? 5000ull - (i1 - i0) / 1000000ull : 0;
+                        unsigned long long ipc = (msr_ipc_ns - ipc0) / 1000000ull;
+                        msr_receipt("  CPU split: game thread working %llu ms, of it %llu ms inside %llu service requests (any waiting they do included; the rest is the game's own translated code and quick kernel calls); graphics thread %llu ms: recording draws %u ms, GX operations %u ms, frame latches %u ms (pacing waits included), submitting to the GPU %u ms (waits for the GPU to finish included), reading command lists %llu ms",
+                                    game, ipc, msr_ipc_n - ipcn0, busy, cs[0], cs[1], cs[2], cs[3], busy > known ? busy - known : 0ull);
+                        ipc0 = msr_ipc_ns; ipcn0 = msr_ipc_n;
+                    }
                     unsigned fg[3] = {msr_frame_gaps[0], msr_frame_gaps[1], msr_frame_gaps[2]};
                     if (g_set.fps60)
                         msr_receipt("  game frames: %u, %u of them late (missed a 60 Hz slot), %u missed two or more; longest %.1f ms",

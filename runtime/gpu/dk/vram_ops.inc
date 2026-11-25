@@ -175,7 +175,10 @@ uint xfer_e(uint x, uint dy, uint from_img) {
         for (uint i = 0u; i < sx; i++) {
             uint xx = x * sx + i, yy = y * sy + j;
             uint c;
-            if (from_img != 0u) c = px_from_bits(px_encode(img_read_s(xx, ih - 1u - yy, iw, ih), fi), fi);   // as k_store, then px_read
+            // as k_store (in the render target's own format, q[2].x), then px_read (in the transfer's):
+            // ALBW's top target is format 3 (RGB565 in the render target numbering) sent with transfer
+            // format 2 (RGB565 in the GX numbering); before test12b this encoded with fi and was wrong
+            if (from_img != 0u) c = px_from_bits(px_encode(img_read_s(xx, ih - 1u - yy, iw, ih), q[2].x), fi);
             else c = px_read(inp + (in_linear != 0u ? yy * iw + xx : tiled_index(xx, yy, iw)) * bi, fi);
             ar += ch(c, 0u); ag += ch(c, 1u); ab += ch(c, 2u); aa += ch(c, 3u);
         }

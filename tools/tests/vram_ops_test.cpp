@@ -21,6 +21,7 @@ static std::vector<u32> g_vram(VRAM_BYTES / 4);
 static std::vector<u32> g_img(1024 * 1024);
 static u32 g_img_w = 1;
 static std::vector<u32> g_out(400 * 240);
+static unsigned g_pic_ok;
 struct UV4 { u32 x, y, z, w; };
 static UV4 q[4];
 #define LDW(i) g_vram[(i)]
@@ -341,6 +342,7 @@ int main() {
     {
         struct T { u32 addr, w, h, fmt, out, odims, flags; };
         std::vector<T> ts = {{0x08CA00, 240, 400, 0, 0x000000, 0x019000F0, 0x00001000}, {0x08CA00, 240, 400, 0, 0x300000, 0x014000F0, 0x00001004},
+                             {0x0BB880, 240, 400, 3, 0x02EE00, 0x019000F0, 0x00002200}, {0x0C4E80, 240, 400, 3, 0x3A8C00, 0x014000F0, 0x00002204},
                              {0x4B8A00, 512, 256, 0, 0x5B8A00, 0x01000200, 0x02000020}};
         for (u32 fi = 0; fi < 5; fi++)
             for (u32 fo = 0; fo < 5; fo++)
@@ -358,7 +360,9 @@ int main() {
             run((t.odims & 0xFFFF) * (t.odims >> 16) / 4, k_transfer);
             auto ref = snapshot();
             memcpy(M(), before.data(), VRAM_BYTES);
+            q[2] = {t.fmt, 0, 0, 0};   // the render target's own format (test12b)
             run((t.odims & 0xFFFF) * (t.odims >> 16) / 4, k_transfer_img);
+            q[2] = {0, 0, 0, 0};
             u32 bytes = t.w * t.h * k_fb_bpp[t.fmt];
             memcpy(&ref[t.addr], &M()[t.addr], bytes);   // the render target's own range is not compared
             char name[96]; snprintf(name, sizeof name, "transfer from image %X fmt %u flags %08X", t.addr, t.fmt, t.flags);
@@ -535,40 +539,57 @@ int main() {
             run(W * 240, k_screen);
             printf("%s screen format %u flip %d\n", memcmp(ref.data(), g_out.data(), W * 240 * 4) ? (g_fail++, "FAIL") : "ok  ", fmt, flip);
         }
-    // test12: framebuffer pictures. k_fbpic then k_picstore must leave VRAM exactly as
-    // k_transfer_img does, and k_picscreen must give exactly what k_screen gives from that VRAM.
-    for (u32 fi = 0; fi < 2; fi++)
-        for (u32 fo = 0; fo < 5; fo++)
-            for (u32 flip = 0; flip < 2; flip++)
-                for (u32 oh : {400u, 320u}) {
-                    const u32 rt = 0x08CA00, out = 0x2EE00;
-                    randomize();
-                    g_img_w = 240;
-                    for (u32 i = 0; i < 240 * 400; i++) g_img[i] = rnd() ^ (rnd() << 16);
-                    auto before = snapshot();
-                    q[0] = {rt, out, (400u << 16) | 240u, (oh << 16) | 240u};
-                    q[1] = {(fi << 8) | (fo << 12) | flip, 0, 0, 0};
-                    q[3] = {0, 0, 0, 0};
-                    run(240 * oh / 4, k_transfer_img);
-                    auto ref = snapshot();
-                    UV4 tq0 = q[0], tq1 = q[1];
-                    q[0] = {out, 240 * k_fb_bpp[fo], fo, oh};
-                    q[1] = {0, 1, 0, 0};
-                    run(oh * 240, k_screen);
-                    std::vector<u32> ref_scr(g_out.begin(), g_out.begin() + oh * 240);
-                    memcpy(M(), before.data(), VRAM_BYTES);
-                    q[0] = tq0; q[1] = tq1;
-                    run(240 * oh, k_fbpic);
-                    std::vector<u32> pic(g_out.begin(), g_out.begin() + 240 * oh);
-                    run(240 * oh / 4, k_picstore);
-                    char name[96]; snprintf(name, sizeof name, "picture then store, %u -> %u flip %u height %u", fi, fo, flip, oh);
-                    check(name, ref);
-                    memcpy(M(), pic.data(), pic.size() * 4);
-                    q[0] = {0, 0, fo, oh};
-                    q[1] = {0, 1, 0, 0};
-                    run(oh * 240, k_picscreen);
-                    printf("%s screen from the picture, %u -> %u flip %u height %u\n", memcmp(ref_scr.data(), g_out.data(), oh * 240 * 4) ? (g_fail++, "FAIL") : "ok  ", fi, fo, flip, oh);
-                }
+    // test12/12b: framebuffer pictures against the old route (k_store, then k_transfer from VRAM,
+    // then k_screen): k_fbpic then k_picstore must leave VRAM the same outside the target, and
+    // k_picscreen must give the same screen. Every target format with the transfer format of the
+    // same pixel (the GX numbering swaps 2 and 3), ALBW's own flags 0x2200 and 0x2204, native and 2x.
+    {
+        static const u32 gx_of_rt[5] = {0, 1, 3, 2, 4};
+        for (u32 rtf = 0; rtf < 5; rtf++)
+            for (u32 fo = 0; fo < 5; fo++)
+                for (u32 extra : {0u, 1u, 4u})   // flip, ALBW's bottom-screen bit
+                    for (u32 oh : {400u, 320u})
+                        for (u32 s2 : {1u, 2u}) {
+                            const u32 rt = 0x0BB880, out = 0x2EE00;
+                            u32 fi = gx_of_rt[rtf], flags = (fi << 8) | (fo << 12) | extra;
+                            randomize();
+                            g_img_w = 240 * s2;
+                            for (u32 i = 0; i < 240 * s2 * 400 * s2; i++) g_img[i] = rnd() ^ (rnd() << 16);
+                            auto before = snapshot();
+                            q[0] = {rt, 240, 400, rtf};
+                            q[3] = {s2 == 2 ? 480u : 0u, s2 == 2 ? 800u : 0u, 0, 0};
+                            run(240 * 400 / 4, k_store);
+                            q[0] = {rt, out, (400u << 16) | 240u, (oh << 16) | 240u};
+                            q[1] = {flags, 0, 0, 0};
+                            run(240 * oh / 4, k_transfer);
+                            auto ref = snapshot();
+                            q[0] = {out, 240 * k_fb_bpp[fo], fo, oh};
+                            q[1] = {0, 1, 0, 0};
+                            run(oh * 240, k_screen);
+                            std::vector<u32> ref_scr(g_out.begin(), g_out.begin() + oh * 240);
+                            memcpy(M(), before.data(), VRAM_BYTES);
+                            q[0] = {rt, out, (400u << 16) | 240u, (oh << 16) | 240u};
+                            q[1] = {flags, 0, 0, 0};
+                            q[2] = {rtf, 0, 0, 0};
+                            run(240 * oh, k_fbpic);
+                            std::vector<u32> pic(g_out.begin(), g_out.begin() + 240 * oh);
+                            run(240 * oh / 4, k_picstore);
+                            q[2] = {0, 0, 0, 0};
+                            q[3] = {0, 0, 0, 0};
+                            u32 bytes = 240 * 400 * k_fb_bpp[rtf];
+                            memcpy(&ref[rt], &M()[rt], bytes);   // the target's own range is not compared (not stored on the new route)
+                            char name[96]; snprintf(name, sizeof name, "picture then store, target %u, transfer %u -> %u, bits %u, height %u, %ux", rtf, fi, fo, extra, oh, s2);
+                            check(name, ref);
+                            memcpy(M(), pic.data(), pic.size() * 4);
+                            q[0] = {0, 0, fo, oh};
+                            q[1] = {0, 1, 0, 0};
+                            run(oh * 240, k_picscreen);
+                            int bad = memcmp(ref_scr.data(), g_out.data(), oh * 240 * 4) != 0;
+                            if (bad) { g_fail++; printf("FAIL screen from the picture, target %u, transfer %u -> %u, bits %u, height %u, %ux\n", rtf, fi, fo, extra, oh, s2); }
+                            else g_pic_ok++;
+                        }
+        printf("ok   %u screens from pictures\n", g_pic_ok);
+    }
     printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail != 0;
 }

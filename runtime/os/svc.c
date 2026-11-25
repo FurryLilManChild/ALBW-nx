@@ -19,6 +19,7 @@
 static u32 g_heap_used, g_linear_used;
 volatile u32 msr_work_done;   // bumped by GX commands and file reads (stall detection)
 static unsigned g_svc_count, g_ipc_count;
+unsigned long long msr_ipc_ns, msr_ipc_n;   // test12b
 static unsigned g_svc_hist[0x80];
 unsigned msr_svc_limit = 2000000;
 u64 msr_time_limit_ns = 20000000000ull;   // the probe stops after 20 s of game time
@@ -255,7 +256,13 @@ void msr_svc(Cpu* c, u32 imm) {
         return;
     }
     case 0x32:  // SendSyncRequest(handle)
-        ipc(c, r[0]);
+        {   // test12b: CPU time answering the game's service requests (the receipt's CPU split)
+            extern unsigned long long msr_ipc_ns, msr_ipc_n;
+            unsigned long long t0 = msr_now_ns();
+            ipc(c, r[0]);
+            msr_ipc_ns += msr_now_ns() - t0;
+            msr_ipc_n++;
+        }
         r[0] = 0;
         sched_after_signal(c);   // a service may have woken a higher-priority thread
         return;

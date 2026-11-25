@@ -439,6 +439,11 @@ static DkGpuAddr g_pic_gpu;
 static u32 g_pic_next, g_pic_keep;
 static volatile int g_pic_on = 1;
 static unsigned g_pic_made, g_pic_stored, g_pic_dropped;
+// test12b: why a transfer did not become a picture: 0 linear input, 1 no render target image newer
+// than VRAM, 2 not exactly the target, 3 pixel sizes differ, 4 not a whole screen (flags, size),
+// 5 no free slot
+static unsigned g_pic_refuse[6];
+void dkr_pic_refusals(unsigned out[6]) { memcpy(out, g_pic_refuse, sizeof g_pic_refuse); memset(g_pic_refuse, 0, sizeof g_pic_refuse); }
 static volatile unsigned g_pic_shown, g_pic_vram_screens, g_pic_vram_pending;
 // flush(): the pictures' state as submitted becomes what the main thread may show. Before test12's
 // review the main thread read the live state, which could name a picture whose kernel (or a VRAM
@@ -497,7 +502,8 @@ static void pic_overwrite(u32 a, u32 n) {
 // The transfer d (dk_gx op 3) from the render target is as a picture: 1 if done that way.
 static int pic_defer(const u32* d, const Surf* is) {
     u32 fo = (d[4] >> 12) & 7, ow = d[3] & 0xFFFF, oh = d[3] >> 16;
-    if (!g_pic_on || !g_pic_mem || (d[4] & 0x22) || ((d[4] >> 24) & 3) || fo > 4 || d[2] != 0x019000F0u || ow != 240 || (oh != 400 && oh != 320)) return 0;
+    if (!g_pic_on || !g_pic_mem) return 0;
+    if ((d[4] & 0x22) || ((d[4] >> 24) & 3) || fo > 4 || d[2] != 0x019000F0u || ow != 240 || (oh != 400 && oh != 320)) { g_pic_refuse[4]++; return 0; }
     Pic* p = 0;
     for (int k = 0; k < PIC_N && !p; k++) if (g_pic[k].addr == d[1]) p = &g_pic[k];
     // a free slot the main thread can no longer show (its published state is empty) first
@@ -507,10 +513,11 @@ static int pic_defer(const u32* d, const Surf* is) {
         int k = (int)(g_pic_next++ % PIC_N);
         if (pic_free(k)) p = &g_pic[k];
     }
-    if (!p) return 0;
+    if (!p) { g_pic_refuse[5]++; return 0; }
     if (p->pending && p->addr != d[1]) pic_store(p);
     u32 i = (u32)(p - g_pic);
     u32 q[16] = {d[0] - VRAM_BASE, d[1] - VRAM_BASE, d[2], d[3], d[4]};
+    q[8] = is->fmt;   // the render target's own format (vram_ops.inc xfer_e)
     if (is->scaled) { q[12] = is->sw; q[13] = is->sh; }
     kernel_ex(K_FBPIC, q, 240 * oh, &is->img, 0, g_vram_gpu, VRAM_SIZE, g_pic_gpu + i * PIC_WORDS * 4, PIC_WORDS * 4);
     p->fo = fo;
@@ -1027,7 +1034,10 @@ static void cmd_add_chunk(void) {
 }
 static void cmd_out_of_memory(void* user, DkCmdBuf cmd, size_t need) { (void)user; (void)cmd; (void)need; cmd_add_chunk(); }
 
-static void flush(int wait) {
+static u64 g_t_flush;
+static void flush_body(int wait);
+static void flush(int wait) { u64 t0 = armGetSystemTick(); flush_body(wait); g_t_flush += armGetSystemTick() - t0; }
+static void flush_body(int wait) {
     ts_mark(TS_NONE);   // the end of the list's last segment
     u64 lk0 = armTicksToNs(armGetSystemTick());
     mutexLock(g_qlock);
@@ -1488,8 +1498,10 @@ static void dk_fill(u32 start, u32 end, u32 value, u32 width) {
 // or Through VRAM (0).
 static int g_img_path = 1;
 void dkr_set_img_path(int on) { g_img_path = on; }
-static Surf* img_source(u32 a, u32 n) {
-    if (!g_img_path) return 0;
+static Surf* img_source_ex(u32 a, u32 n, int force);
+static Surf* img_source(u32 a, u32 n) { return img_source_ex(a, n, 0); }
+static Surf* img_source_ex(u32 a, u32 n, int force) {
+    if (!g_img_path && !force) return 0;
     Surf* src = 0;
     for (int k = 0; k < MAX_SURF; k++) {
         Surf* s = &g_surf[k];
@@ -1660,8 +1672,16 @@ static int dk_gx(int op, const u32* d) {
         if (!inb || !outb || !in_vram(d[0], inb) || !in_vram(d[1], outb) || ((d[0] | d[1]) & 3) || (ow * oh) & 3) return 0;
         MSR_PERF_BEGIN(PERF_TRANSFER);
         u32 iw = d[2] & 0xFFFF, ih = d[2] >> 16;
-        Surf* is = (d[4] & 2) ? 0 : img_source(d[0], inb);   // tiled input only
-        if (is && is->addr == d[0] && is->w == iw && is->h == ih && is->fmt == fi) {
+        // tiled input only; Screens (test12) uses the image whatever the Copies row says
+        int screen_shaped = !(d[4] & 0x22) && !((d[4] >> 24) & 3) && d[2] == 0x019000F0u && (d[3] & 0xFFFF) == 240 && ((d[3] >> 16) == 400 || (d[3] >> 16) == 320);
+        int count = g_pic_on && screen_shaped;   // refusals are counted for whole-screen transfers only
+        Surf* is = (d[4] & 2) ? 0 : img_source_ex(d[0], inb, count);
+        // test12b: the render target's format and the transfer's are numbered differently (3 and 2
+        // are both RGB565), so they match by pixel size; the kernels encode with the target's own
+        if (!is) { if (count) g_pic_refuse[(d[4] & 2) ? 0 : 1]++; }
+        else if (is->addr != d[0] || is->w != iw || is->h != ih) { if (count) g_pic_refuse[2]++; is = 0; }
+        else if (k_bpp[is->fmt] != k_fb_bytes[fi]) { if (count) g_pic_refuse[3]++; is = 0; }
+        if (is) {
             g_pic_keep = d[1];
             vram_will_write(d[1], outb);
             g_pic_keep = 0;
@@ -1673,6 +1693,7 @@ static int dk_gx(int op, const u32* d) {
             }
             pic_overwrite(d[1], outb);   // not as a picture: an older one for this framebuffer goes
             u32 q[16] = {d[0] - VRAM_BASE, d[1] - VRAM_BASE, d[2], d[3], d[4]};
+            q[8] = is->fmt;
             if (is->scaled) { q[12] = is->sw; q[13] = is->sh; }
             kernel(K_TRANSFER_IMG, q, ow * oh / 4, &is->img, 0);
             vram_touch(d[1], outb);
@@ -2409,6 +2430,21 @@ static void shader_load(DkShader* sh, const u8* code, u32 size, u32* code_off) {
     *code_off += (size + DK_SHADER_CODE_ALIGNMENT - 1) & ~(DK_SHADER_CODE_ALIGNMENT - 1);
 }
 
+// test12b: the graphics thread's time split (receipt "CPU split"): recording draws (state, shaders,
+// textures, vertices; everything dk_draw does), the GX operations, frame latches (pacing waits
+// included, reported apart by dkr_pace_stats) and command list submits. The rest of its busy time
+// is reading the game's command lists.
+static u64 g_t_draw, g_t_gx, g_t_latch;
+// (submits inside them count only as submitting: their time is taken out of the caller's)
+static int dk_draw_timed(int indexed) { u64 f0 = g_t_flush, t0 = armGetSystemTick(); int r = dk_draw(indexed); g_t_draw += armGetSystemTick() - t0 - (g_t_flush - f0); return r; }
+static int dk_gx_timed(int op, const u32* d) { u64 f0 = g_t_flush, t0 = armGetSystemTick(); int r = dk_gx(op, d); g_t_gx += armGetSystemTick() - t0 - (g_t_flush - f0); return r; }
+static void dk_latch_timed(int screen) { u64 f0 = g_t_flush, t0 = armGetSystemTick(); dk_latch(screen); g_t_latch += armGetSystemTick() - t0 - (g_t_flush - f0); }
+void dkr_cpu_split(unsigned out_ms[4]) {
+    out_ms[0] = (unsigned)(armTicksToNs(g_t_draw) / 1000000); out_ms[1] = (unsigned)(armTicksToNs(g_t_gx) / 1000000);
+    out_ms[2] = (unsigned)(armTicksToNs(g_t_latch) / 1000000); out_ms[3] = (unsigned)(armTicksToNs(g_t_flush) / 1000000);
+    g_t_draw = g_t_gx = g_t_latch = g_t_flush = 0;
+}
+
 void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     g_dev = dev;
     g_q = q;
@@ -2497,12 +2533,12 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     dkImageInitialize(&g_lut_img, &lay, g_img, img_alloc(&lay));
     g_img_floor = g_img_pos;   // render targets go after the lighting tables
 
-    pica_draw_hook = dk_draw;
+    pica_draw_hook = dk_draw_timed;
     pica_sync_hook = dk_sync;
     pica_invalidate_hook = dk_invalidate;
     pica_fill_hook = dk_fill;
-    pica_gx_hook = dk_gx;
-    pica_latch_hook = dk_latch;
+    pica_gx_hook = dk_gx_timed;
+    pica_latch_hook = dk_latch_timed;
     msr_receipt("gpu: deko3d PICA renderer ready (shaders %u + %u bytes)", (unsigned)pica_vsh_dksh_size, (unsigned)pica_fsh_dksh_size);
 }
 

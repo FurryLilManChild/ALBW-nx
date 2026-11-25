@@ -26,14 +26,26 @@ MSR-nx's list (in that repo's docs/pitfalls.md) applies here too. New ones:
 
 ## LCD framebuffer formats are not render target formats (switch-test8)
 
-The 3DS numbers pixel formats two ways. Render targets (PICA register 0x117) and GX transfer inputs
-read 2 as RGB5A1 and 3 as RGB565; LCD framebuffers (GSP framebuffer info) and display transfer
-outputs read 2 as RGB565 and 3 as RGB5A1. The screen output (vram_ops.inc k_screen, main_nx.c
+The 3DS numbers pixel formats two ways. Render targets (PICA register 0x117) read 2 as RGB5A1 and 3
+as RGB565; LCD framebuffers (GSP framebuffer info) and display transfers (GX flags, input and
+output) read 2 as RGB565 and 3 as RGB5A1. (Corrected in test12b: this said transfer inputs used the
+render target numbering. Our transfer kernels still decode and encode with the render target
+numbering, which is bit-exact when input and output formats are equal, as in all of ALBW's
+transfers, and wrong for a converting or shrinking 16-bit transfer.) The screen output (vram_ops.inc k_screen, main_nx.c
 convert_screen) used the render target numbering, so ALBW's RGB565 screens were read as RGB5A1:
 blue squiggles and a purple cast over both screens from the first boot on. Frame captures did not
 show it, because they record VRAM before this last step. Lesson: when the picture on the Switch is
 wrong and a capture of the same moment is right, look at the screen output path first, and compare
 the saved Switch output pictures (t###_screen.png) with the capture.
+
+## Comparing a render target format with a transfer format (test12)
+
+test12's screens-from-images route never ran: dk_gx compared the render target's format (3, RGB565
+in the render target numbering) with the transfer's (2, RGB565 in the GX numbering), so every
+transfer was refused, and the image path for transfers had in fact never run for ALBW. The CPU test
+only covered 32-bit targets, where the two numberings agree. Lesson: test with the game's own
+register values (read them from a capture), and have the receipt count every refusal with its
+reason, so a feature that never engages shows up in the first run instead of as "no change".
 
 ## A stale dk_shaders.h hides kernel fixes (switch-test8)
 
