@@ -25,6 +25,7 @@ typedef struct {
     int noskip;        // skip unseen work (gpu/frame_plan.c): 0 on, 1 off (switch-test9 flicker check)
     int copies;        // GX copies and transfers: 0 from render target images, 1 through VRAM (dk_pica.c img_source)
     int screens_vram;  // test12 Screens: 0 direct from framebuffer pictures, 1 through VRAM (dk_pica.c pic_defer)
+    int xlate;         // Draw state: 0 Translated (kept and used again), 1 Full every draw, 2 Check (dk_pica.c Option A)
     u64 bind[NBIND];   // Switch button (HidNpadButton_*) for A, B, X, Y, L, R, Start, Select, Next beam
 } PortSettings;
 
@@ -39,7 +40,7 @@ void port_menu_init(const char* settings_path);
 u32 port_menu_input(u64 held);
 // The menu panel, PANEL_W x PANEL_H RGBA, when it changed since the last call (else 0).
 #define PANEL_W 800
-#define PANEL_H 720   // 25 rows of 25 pixels since test12
+#define PANEL_H 720   // 26 rows of 24 pixels since the Draw state row
 const u32* port_menu_panel(void);
 // Where the screens go on the 1280x720 output for the current layout (w or h 0: not shown).
 typedef struct { int x, y, w, h; } Rect;

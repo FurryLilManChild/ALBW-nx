@@ -1,0 +1,44 @@
+// albw-nx probe: which game functions write PICA draw commands (MSR_WATCH builds only).
+// msr_watch_store runs on every guest store of a draw command header (register 0x22E or 0x22F);
+// it counts the C call stack (the recompiled functions F_xxxxxxxx are real C functions, so the C
+// stack is the guest call stack) and msr_watch_report writes the most common stacks.
+#ifdef MSR_WATCH
+#include <execinfo.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define DEPTH 14
+#define SLOTS 4096
+typedef struct { void* pc[DEPTH]; int n; unsigned count; u32 value, addr; } Stack;
+static Stack g_st[SLOTS];
+static unsigned g_hits;
+void msr_watch_store(u32 a, u32 v) {
+    void* pc[DEPTH + 1];
+    int n = backtrace(pc, DEPTH + 1) - 1;   // skip ourselves
+    if (n <= 0) return;
+    g_hits++;
+    u32 h = 2166136261u;
+    for (int k = 0; k < n; k++) h = (h ^ (u32)(uintptr_t)pc[k + 1]) * 16777619u;
+    for (u32 i = 0; i < SLOTS; i++) {
+        Stack* s = &g_st[(h + i) % SLOTS];
+        if (!s->count) { memcpy(s->pc, pc + 1, sizeof(void*) * n); s->n = n; s->count = 1; s->value = v; s->addr = a; return; }
+        if (s->n == n && !memcmp(s->pc, pc + 1, sizeof(void*) * n)) { s->count++; return; }
+    }
+}
+static int by_count(const void* a, const void* b) { return (int)((const Stack*)b)->count - (int)((const Stack*)a)->count; }
+void msr_watch_report(const char* path) {
+    FILE* f = fopen(path, "w");
+    if (!f) return;
+    qsort(g_st, SLOTS, sizeof(Stack), by_count);
+    fprintf(f, "draw header stores: %u\n", g_hits);
+    for (int i = 0; i < 40 && g_st[i].count; i++) {
+        fprintf(f, "== %u stores (value %08X at %08X)\n", g_st[i].count, g_st[i].value, g_st[i].addr);
+        char** sym = backtrace_symbols(g_st[i].pc, g_st[i].n);
+        for (int k = 0; k < g_st[i].n; k++) fprintf(f, "  %s\n", sym ? sym[k] : "?");
+        free(sym);
+    }
+    fclose(f);
+}
+#endif

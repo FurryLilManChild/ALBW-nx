@@ -68,6 +68,21 @@ void (*pica_fill_hook)(u32 start, u32 end, u32 value, u32 width);
 int (*pica_gx_hook)(int op, const u32* d);
 void (*pica_latch_hook)(int screen);
 unsigned pica_program_version;
+// Option A (native front end, 2026-11-25): the renderer keeps what it derived for the last draw and
+// reuses it while nothing it derives from has changed. pica_state_version moves when a register the
+// renderer reads changes value (g_state_reg class 1, state_regs_init), pica_value_version when a
+// register it only takes values from does (class 2);
+// pica_unif_version when a vertex shader float uniform is written; pica_list_serial at every list.
+unsigned pica_state_version, pica_unif_version, pica_list_serial;
+unsigned g_state_seen, g_state_new;   // probe (MSR_BLOBSTATS): draws whose whole state was seen before
+unsigned pica_draws_same_state;   // draws whose state was unchanged since the draw before (receipt)
+// g_state_reg: 1 for a register the renderer derives its structure from (shaders, render state,
+// render target), 2 for one it only takes values from (texture addresses and sizes, combiner
+// constants, light colors and positions, vertex shader boolean and integer uniforms): a draw whose
+// structure is unchanged reuses its translation and only takes the new values.
+static u8 g_state_reg[PICA_REGS];
+static void state_regs_init(void);
+unsigned pica_value_version;
 
 void pica_load_attributes(u32 index, Vec4* in) {
     const u32* r = g_pica.reg;
@@ -399,6 +414,25 @@ static const u32 k_fs_regs[][2] = {
     {0x1C2, 7}, {0x1C3, ~0u}, {0x1C4, ~0u}, {0x1D0, ~0u}, {0x1D1, ~0u}, {0x1D2, ~0u}, {0x1D9, ~0u},
     {0x149, 0xF}, {0x159, 0xF}, {0x169, 0xF}, {0x179, 0xF}, {0x189, 0xF}, {0x199, 0xF}, {0x1A9, 0xF}, {0x1B9, 0xF},
 };
+
+static void state_regs_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    // values: the fragment registers outside the fragment shader key, and the vertex shader's
+    // boolean and integer uniforms and input permutation (pushed every draw)
+    for (u32 id = 0x80; id <= 0x1DF; id++) g_state_reg[id] = 2;
+    for (u32 id = 0x2B0; id <= 0x2B8; id++) g_state_reg[id] = 2;
+    g_state_reg[0x2BB] = g_state_reg[0x2BC] = 2;
+    // structure: the fragment shader key, raster, viewport and depth setup, blending, depth and
+    // stencil, the render targets, the vertex shader key, geometry shader setup
+    for (u32 k = 0; k < sizeof k_fs_regs / sizeof k_fs_regs[0]; k++) g_state_reg[k_fs_regs[k][0]] = 1;
+    static const u32 ranges[][2] = {{0x40, 0x6F}, {0x100, 0x11F}, {0x229, 0x229}, {0x244, 0x244}, {0x280, 0x28F}, {0x2B9, 0x2BA}, {0x2BD, 0x2BF}};
+    for (u32 k = 0; k < sizeof ranges / sizeof ranges[0]; k++)
+        for (u32 id = ranges[k][0]; id <= ranges[k][1]; id++) g_state_reg[id] = 1;
+    // data ports, with versions of their own (pica_lut_version)
+    for (u32 id = 0x1C5; id <= 0x1CF; id++) if (id != 0x1C6) g_state_reg[id] = 0;
+}
 #define FS_NREGS (sizeof k_fs_regs / sizeof k_fs_regs[0])
 #define FS_LIGHT_FIRST 30
 const char* pica_fs_dump_path;
@@ -576,6 +610,23 @@ static void draw(int indexed) {
 }
 static void draw_inner(int indexed) {
     const u32* r = g_pica.reg;
+    {   // receipt: how often a draw's state is the same as the draw before it in the same list
+        static unsigned sv = ~0u, ls = ~0u;
+        if (sv == pica_state_version && ls == pica_list_serial) pica_draws_same_state++;
+        sv = pica_state_version; ls = pica_list_serial;
+    }
+#ifdef MSR_BLOBSTATS
+    {   // and how often its whole state was seen before (a cache of translations, one per state)
+        extern unsigned g_state_seen, g_state_new;
+        static u64 seen[16384];
+        u64 h = 1469598103934665603ull ^ pica_program_version * 31 ^ (u64)pica_lut_version << 20;
+        for (u32 id = 0; id < PICA_REGS; id++) if (g_state_reg[id] == 1) h = (h ^ r[id]) * 1099511628211ull;
+        u32 slot = (u32)(h ^ h >> 29) & 16383, hit = 0;
+        for (u32 t = 0; t < 8; t++) if (seen[(slot + t) & 16383] == h) { hit = 1; break; }
+        if (hit) g_state_seen++;
+        else { g_state_new++; static u32 rr; seen[(slot + (rr++ & 7)) & 16383] = h; }
+    }
+#endif
     u32 n = r[0x228], first = r[0x22A];
     if (n > MAX_DRAW) n = MAX_DRAW;
     g_pica.draws++;
@@ -671,8 +722,16 @@ static void write_reg(u32 id, u32 value, u32 mask) {
     u32 bits = k_bytes[mask & 0xF];
     u32* r = g_pica.reg;
     if (id != 0x233 && id != 0x234 && id != 0x235) flush_immediate();
+    u32 old = r[id];
     r[id] = (r[id] & ~bits) | (value & bits);
     value = r[id];
+    if (value != old && g_state_reg[id] == 2) pica_value_version++;
+    else if (value != old && g_state_reg[id]) {
+        pica_state_version++;
+#ifdef MSR_BLOBSTATS
+        { extern unsigned g_reg_changes[PICA_REGS]; g_reg_changes[id]++; }
+#endif
+    }
     ShaderUnit* u = id >= 0x2B0 ? &g_pica.vs : &g_pica.gs;
     u32 off = id >= 0x2B0 ? id - 0x2B0 : id - 0x280;
     int shader_block = (id >= 0x280 && id < 0x2AE) || (id >= 0x2B0 && id < 0x2DE);
@@ -682,6 +741,7 @@ static void write_reg(u32 id, u32 value, u32 mask) {
         case 0x10: u->f_index = value & 0x7F; u->f_wide = value >> 31; u->f_pos = 0; return;
         case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17: case 0x18:
             uniform_word(u, value);
+            pica_unif_version++;
             return;
         case 0x1B: u->program_pos = value & 0xFFF; if (mirror) g_pica.gs.program_pos = u->program_pos; return;
         case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x20: case 0x21: case 0x22: case 0x23:
@@ -728,8 +788,15 @@ static void write_reg(u32 id, u32 value, u32 mask) {
     }
 }
 
+#ifdef MSR_BLOBSTATS
+void pica_blobstats_report(void);
+#endif
 void pica_summary(void) {
+#ifdef MSR_BLOBSTATS
+    pica_blobstats_report();
+#endif
     extern unsigned msr_sw_triangles;
+    msr_receipt("gpu: %u draws with the same state as the draw before them in the same list", pica_draws_same_state);
     msr_receipt("gpu: %u command lists, %u draws (%u indexed, %u with a geometry shader), %u vertices, "
                 "%u immediate vertices, %u triangles rasterized", g_pica.lists, g_pica.draws, g_pica.draws_indexed,
                 g_pica.gs_draws, g_pica.vertices, g_pica.immediate_vertices, msr_sw_triangles);
@@ -739,10 +806,65 @@ void pica_summary(void) {
       if (pica_vs_check_hook && vs_check_summary) vs_check_summary(); }
 }
 
+#ifdef MSR_BLOBSTATS
+// probe only: how much of each frame's command stream comes from blocks that are the same every
+// time they run (the model files' precompiled commands) and how much is rebuilt (native front end
+// study, 2026-11-25)
+#define BS_N 65536
+typedef struct { u32 addr, size, hash, runs, same, words, draws; } BlobStat;
+static BlobStat g_bs[BS_N];
+static u64 g_bs_words_same, g_bs_words_new, g_bs_draws_same, g_bs_draws_new;
+static BlobStat* bs_cur; static u32 bs_draws0, bs_words, bs_same;
+static void bs_begin(u32 addr, const u8* p, u32 size) {
+    u32 h = 2166136261u;
+    for (u32 k = 0; k < size; k++) h = (h ^ p[k]) * 16777619u;
+    u32 slot = (addr * 2654435761u ^ size) % BS_N;
+    BlobStat* b = 0;
+    for (u32 t = 0; t < 64; t++) { BlobStat* c = &g_bs[(slot + t) % BS_N]; if (!c->runs || (c->addr == addr && c->size == size)) { b = c; break; } }
+    if (!b) { bs_cur = 0; return; }
+    bs_same = b->runs && b->hash == h;
+    if (bs_same) b->same++;
+    b->addr = addr; b->size = size; b->hash = h; b->runs++;
+    bs_cur = b; bs_draws0 = g_pica.draws; bs_words = size / 4;
+}
+static void bs_end(void) {
+    if (!bs_cur) return;
+    u32 dr = g_pica.draws - bs_draws0;
+    bs_cur->words += bs_words; bs_cur->draws += dr;
+    if (bs_same) { g_bs_words_same += bs_words; g_bs_draws_same += dr; } else { g_bs_words_new += bs_words; g_bs_draws_new += dr; }
+    bs_cur = 0;
+}
+unsigned g_reg_changes[PICA_REGS];
+void pica_blobstats_report(void) {
+    msr_receipt("state cache: %u draws with a whole state seen before, %u new", g_state_seen, g_state_new);
+    {   // which registers change value most (they keep a draw from reusing the draw before's state)
+        for (int t = 0; t < 30; t++) {
+            u32 best = 0;
+            for (u32 k = 1; k < PICA_REGS; k++) if (g_reg_changes[k] > g_reg_changes[best]) best = k;
+            if (!g_reg_changes[best]) break;
+            msr_receipt("reg changes: %03X %u", best, g_reg_changes[best]);
+            g_reg_changes[best] = 0;
+        }
+    }
+    msr_receipt("blob stats: words from blocks unchanged since their last run %llu, from new or changed blocks %llu; draws %llu and %llu",
+                (unsigned long long)g_bs_words_same, (unsigned long long)g_bs_words_new, (unsigned long long)g_bs_draws_same, (unsigned long long)g_bs_draws_new);
+    u32 distinct = 0, stable = 0;
+    for (u32 k = 0; k < BS_N; k++) if (g_bs[k].runs) { distinct++; if (g_bs[k].same + 1 == g_bs[k].runs) stable++; }
+    msr_receipt("blob stats: %u distinct blocks, %u never changed", distinct, stable);
+}
+#define BS_BEGIN(a, p, n) bs_begin(a, p, n)
+#define BS_END() bs_end()
+#else
+#define BS_BEGIN(a, p, n) (void)0
+#define BS_END() (void)0
+#endif
 void pica_run_list(u32 vaddr, u32 size) {
     g_pica.lists++;
+    pica_list_serial++;
+    state_regs_init();
     const u8* base = g_mem + vaddr;
     u32 n = size / 4, i = 0, jumps = 0;
+    BS_BEGIN(vaddr, base, size);
     while (i + 1 < n) {
         u32 data, hdr;
         memcpy(&data, base + 4 * i, 4);
@@ -761,11 +883,14 @@ void pica_run_list(u32 vaddr, u32 size) {
             g_jump = 0;
             if (++jumps > 4096) break;
             u8* p = pica_ptr(g_jump_addr);
+            BS_END();
             if (!p) break;
+            BS_BEGIN(g_jump_addr, p, g_jump_size);
             base = p;
             n = g_jump_size / 4;
             i = 0;
         }
     }
+    BS_END();
     flush_immediate();
 }

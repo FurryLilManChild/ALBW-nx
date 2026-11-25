@@ -40,7 +40,17 @@ extern u8* g_mem;
 MSR_INLINE u32 rd32(u32 a) { u32 v; memcpy(&v, g_mem + a, 4); return v; }
 MSR_INLINE u32 rd16(u32 a) { u16 v; memcpy(&v, g_mem + a, 2); return v; }
 MSR_INLINE u32 rd8(u32 a) { return g_mem[a]; }
+#ifdef MSR_WATCH
+// probe only (tools/build_probe.sh with MSR_WATCH): stores of a PICA draw command header are logged
+// with the C call stack, to find the game functions that build draws (runtime/probe/watch.c)
+void msr_watch_store(u32 a, u32 v);
+MSR_INLINE void wr32(u32 a, u32 v) {
+    if (__builtin_expect((v & 0xFFFE) == 0x022E && (v >> 28) == 0 && ((v >> 16) & 0xF), 0)) msr_watch_store(a, v);
+    memcpy(g_mem + a, &v, 4);
+}
+#else
 MSR_INLINE void wr32(u32 a, u32 v) { memcpy(g_mem + a, &v, 4); }
+#endif
 MSR_INLINE void wr16(u32 a, u32 v) { u16 h = (u16)v; memcpy(g_mem + a, &h, 2); }
 MSR_INLINE void wr8(u32 a, u32 v) { g_mem[a] = (u8)v; }
 

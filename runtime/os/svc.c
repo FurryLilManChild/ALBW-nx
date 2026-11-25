@@ -1,3 +1,4 @@
+#include <stdlib.h>
 // MSR-nx: 3DS kernel calls, first version (probe).
 //
 // Goal of this version: find out what the game asks the system for, in order. Calls that are
@@ -100,6 +101,8 @@ void msr_svc(Cpu* c, u32 imm) {
         msr_receipt("probe: %llu s of game time reached, stopping", (unsigned long long)(msr_time_limit_ns / 1000000000ull));
         sched_summary();
         { void pica_summary(void); pica_summary(); }
+        { void msr_watch_report(const char* path) __attribute__((weak)); const char* w = getenv("MSR_WATCH_OUT");
+          if (msr_watch_report && w) msr_watch_report(w); }   // probe only (runtime/probe/watch.c)
         msr_fatal(c, "time limit");
     }
     if (sched_poll_timers()) sched_after_signal(c);

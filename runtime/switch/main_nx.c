@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test12c"
+#define MSR_VERSION "0.0.1 test13"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -960,6 +960,18 @@ int main(int argc, char** argv) {
                                 vt[0], vt[1], vt[7], vt[8], vt[2], vt[3], vt[4], vt[5], vt[6]);
                     msr_receipt("  render target stores by cause: %u texture reads, %u copy or transfer sources, %u overwritten nearby, %u CPU reads, %u CPU writes, %u fills, %u resets, %u other",
                                 sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[0]);
+                    {   // Option A: draws whose state was translated before and used again
+                        void dkr_xlate_stats(unsigned out[5]);
+                        unsigned xs[5];
+                        dkr_xlate_stats(xs);
+                        void dkr_draw_phases(unsigned out_ms[7]);
+                        unsigned dp[7];
+                        dkr_draw_phases(dp);
+                        msr_receipt("  recording draws by step: surfaces and textures %u ms, vertex and index data %u ms, descriptors %u ms, uniform pushes %u ms, descriptor binds %u ms, shaders and render state %u ms, draw command %u ms",
+                                    dp[0], dp[1], dp[2], dp[3], dp[4], dp[5], dp[6]);
+                        msr_receipt("  draw state: %u draws used a kept translation (%u of them with new textures or constants), %u derived in full; %u checked, %u differed",
+                                    xs[0], xs[4], xs[1], xs[2], xs[3]);
+                    }
                     {
                         void dkr_pic_refusals(unsigned out[6]);
                         unsigned pr[6];

@@ -16,6 +16,7 @@ void dkr_set_gpu_test(int m);   // gpu/dk/dk_pica.c
 int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (this session only, not saved)
 void dkr_set_img_path(int on);    // gpu/dk/dk_pica.c
 void dkr_set_pic_path(int on);    // gpu/dk/dk_pica.c (test12)
+void dkr_set_xlate(int mode);     // gpu/dk/dk_pica.c (Option A: 1 translated, 0 full, 2 check)
 void dkr_set_scale(int halves);   // gpu/dk/dk_pica.c
 extern volatile u32 msr_frame_limit_ms;   // os/sched.c
 extern volatile int msr_fps60;
@@ -54,7 +55,7 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
 
 // ---- clocks -----------------------------------------------------------------------------------------
 // The clocks the system had when the port first changed one, put back when the port exits.
@@ -109,7 +110,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw2=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw2=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate=%d\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -137,6 +138,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "sync=%d", &v) == 1 && v >= 0 && v < 3) g_set.sync = v;
             else if (sscanf(line, "copies=%d", &v) == 1) g_set.copies = v != 0;
             else if (sscanf(line, "screens=%d", &v) == 1) g_set.screens_vram = v != 0;
+            else if (sscanf(line, "xlate=%d", &v) == 1) g_set.xlate = v >= 0 && v <= 2 ? v : 0;
             else if (sscanf(line, "scale=%d", &v) == 1 && v >= 0 && v < 3) g_set.scale = v;
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
@@ -160,6 +162,8 @@ void port_menu_init(const char* settings_path) {
     dkr_set_img_path(!g_set.copies);
     dkr_set_pic_path(!g_set.screens_vram);
     msr_receipt("menu: screens %s", g_set.screens_vram ? "through VRAM" : "direct");
+    dkr_set_xlate(g_set.xlate == 0 ? 1 : g_set.xlate == 1 ? 0 : 2);
+    msr_receipt("menu: draw state %s", g_set.xlate == 0 ? "translated" : g_set.xlate == 1 ? "full" : "check");
     dkr_set_scale(2 + g_set.scale);
     fps_apply();
     msr_gx_async = !g_set.gxthread;
@@ -200,7 +204,7 @@ static void draw(void) {
     fill(0, PANEL_H - 4, PANEL_W, 4, RGBA(230, 120, 30));
     text(24, 16, "MSR-nx port menu", RGBA(255, 200, 120));
     int y = 56;
-    for (int r = 0; r < NROWS; r++, y += 25) {   // 25 rows since test12
+    for (int r = 0; r < NROWS; r++, y += 24) {   // 26 rows since the Draw state row
         if (r == ROW_BIND0 || r == ROW_RESET) y += 8;
         int sel = r == g_row;
         if (sel) fill(12, y - 4, PANEL_W - 24, 24, RGBA(50, 70, 110));
@@ -218,6 +222,7 @@ static void draw(void) {
         else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
         else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
         else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
+        else if (r == ROW_XLATE) { static const char* m[3] = {"Translated", "Full", "Check"}; label = "Draw state"; snprintf(v, sizeof v, "< %s >", m[g_set.xlate]); }
         else if (r == ROW_SCREENS) { label = "Screens"; snprintf(v, sizeof v, "< %s >", g_set.screens_vram ? "Through VRAM" : "Direct"); }
         else if (r == ROW_COPIES) { label = "Copies"; snprintf(v, sizeof v, "< %s >", g_set.copies ? "Through VRAM" : "From images"); }
         else if (r == ROW_FPS) { label = "Frame counter"; snprintf(v, sizeof v, "< %s >", g_set.show_fps ? "On" : "Off"); }
@@ -279,6 +284,12 @@ u32 port_menu_input(u64 held) {
             g_set.copies = !g_set.copies;
             dkr_set_img_path(!g_set.copies);
             msr_receipt("menu: copies %s", g_set.copies ? "through VRAM" : "from images");
+            g_dirty = 1;
+        }
+        if ((dx || (down & HidNpadButton_A)) && g_row == ROW_XLATE) {
+            g_set.xlate = (g_set.xlate + (dx < 0 ? 2 : 1)) % 3;
+            dkr_set_xlate(g_set.xlate == 0 ? 1 : g_set.xlate == 1 ? 0 : 2);
+            msr_receipt("menu: draw state %s", g_set.xlate == 0 ? "translated" : g_set.xlate == 1 ? "full" : "check");
             g_dirty = 1;
         }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_SCREENS) {

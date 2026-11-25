@@ -103,6 +103,39 @@ typedef struct {
 static u32 g_surf_gen;
 static void surf_written(Surf* s) { s->gen = ++g_surf_gen; }
 
+// ---- Option A: translated draw state (2026-11-25) ---------------------------------------------------
+// What dk_draw derives from the GPU registers (render target, textures and their descriptors,
+// shaders, rasterizer, blend, depth, viewport, scissor, the fragment uniforms) is kept from the
+// draw before and used again, not derived again, while none of its inputs has changed: no register
+// the renderer reads changed value (pica_state_version), the same lighting tables and shader
+// program, no GX operation, sync or latch in between, the same command list and scale, and no
+// texture read from the render target being drawn. What changes per draw (vertex and index data,
+// the vertex uniforms, the primitive) is still done every draw. Port menu "Draw state": Translated
+// (this), Full (every draw from the registers), Check (Full, compared with the kept translation).
+extern unsigned pica_state_version, pica_unif_version, pica_value_version;
+static int g_xlate_mode = 1;
+static unsigned g_gx_serial;
+typedef struct {
+    int valid, scale; unsigned sv, valv, lutv, progv, gxs;
+    u32 cva, dva, W, H;   // the targets as the registers name them (eye reuse redirects them directly)
+    Surf* cs, *ds; DkImage* tex[3]; u32 doff, islot[4], sslot[4];
+    DkShader const* sh[2]; int ez; u64 state_hash;
+} Xlate;
+static Xlate g_x;
+// receipt: where dk_draw's CPU time goes (surfaces and textures; vertex and index data; descriptors;
+// uniform pushes; descriptor binds; shaders and render state; the draw command)
+static u64 g_t_ph[7];
+#define PH(k) do { u64 t_ = armGetSystemTick(); g_t_ph[k] += t_ - ph_t; ph_t = t_; } while (0)
+void dkr_draw_phases(unsigned out_ms[7]) {
+    for (int k = 0; k < 7; k++) { out_ms[k] = (unsigned)(armTicksToNs(g_t_ph[k]) / 1000000); g_t_ph[k] = 0; }
+}
+static unsigned g_x_fast, g_x_full, g_x_checked, g_x_bad, g_x_logged, g_x_values;
+void dkr_set_xlate(int mode) { g_xlate_mode = mode; g_x.valid = 0; }
+void dkr_xlate_stats(unsigned out[5]) {
+    out[0] = g_x_fast; out[1] = g_x_full; out[2] = g_x_checked; out[3] = g_x_bad; out[4] = g_x_values;
+    g_x_fast = g_x_full = g_x_checked = g_x_bad = g_x_values = 0;
+}
+
 // The resolution scaler (port menu): the top screen's 3D render targets (240 x 400, in VRAM) and
 // their depth buffers are drawn at g_scale / 2 times their size. Everything that reads them back to
 // the 3DS's VRAM shrinks them again (vram_ops.inc img_read_s); the top screen itself is shown from
@@ -240,9 +273,12 @@ static unsigned g_barriers_asked, g_barriers_done;
 //    pushed and bound only when different from the last draw's (in this command list).
 static volatile int g_gpu_test;   // switch-test10 port menu "GPU test": 0 off, 1 draws skipped (only their setup reaches the GPU), 2 flat pixel shader
 static const DkShader* g_flat_fsh;
-void dkr_set_gpu_test(int m) { g_gpu_test = m; }
+void dkr_set_gpu_test(int m) { g_gpu_test = m; g_x.valid = 0; }
 static volatile int g_desc_shared = 1, g_state_cache = 1;
-void dkr_set_draw_opts(int shared_desc, int state_cache) { g_desc_shared = shared_desc; g_state_cache = state_cache; }
+void dkr_set_draw_opts(int shared_desc, int state_cache) {
+    g_x.valid = 0;   // Option A: a kept translation does not outlive a setting change
+    g_desc_shared = shared_desc; g_state_cache = state_cache;
+}
 #define DESC_N 4096
 static DkMemBlock g_desc_mem;
 static u32 g_desc_img_n, g_desc_smp_n;
@@ -627,6 +663,7 @@ static void surf_readback(Surf* s) {
 // cleared (this game clears them every frame).
 static u32 g_img_floor;
 static void surf_reset_all(void) {
+    g_x.valid = 0;   // Option A: kept surfaces go
     g_why = WHY_RESET;
     for (int k = 0; k < MAX_SURF; k++)
         if (g_surf[k].used && g_surf[k].gpu_dirty) surf_readback(&g_surf[k]);
@@ -1153,6 +1190,19 @@ static DkWrapMode wrap(u32 m) {
 
 static const u32 k_texregs[3][5] = {{0x81, 0x82, 0x83, 0x85, 0x8E}, {0x91, 0x92, 0x93, 0x95, 0x96}, {0x99, 0x9A, 0x9B, 0x9D, 0x9E}};
 
+
+// a texture of this draw that reads the target or depth buffer being drawn (any byte of it)
+static int tex_reads_target(const u32* r, DkImage* const* tex, Surf* cs, Surf* ds) {
+    for (int u = 0; u < 3; u++) {
+        if (!tex[u]) continue;
+        u32 dim = r[k_texregs[u][1]], fmt = r[k_texregs[u][4]] & 0xF;
+        if (fmt >= 14) return 1;   // not a format the texture cache knows: never kept
+        u32 ta = pica_vaddr(r[k_texregs[u][3]] << 3), tb = ((dim >> 16) & 0x7FF) * (dim & 0x7FF) * k_tex_bits[fmt] / 8;
+        if (!tb) tb = 1;
+        if (overlaps(cs, ta, tb) || (ds && overlaps(ds, ta, tb))) return 1;
+    }
+    return 0;
+}
 static int dk_draw(int indexed) {
     u32* r = g_pica.reg;
     if ((r[0x229] & 3) == 2) return 1;   // geometry shader draws: not yet (none seen in this game)
@@ -1167,9 +1217,37 @@ static int dk_draw(int indexed) {
         msr_receipt("gpu: 3D screen drawn at %d.%dx", g_scale / 2, g_scale & 1 ? 5 : 0);
     }
 
+    u64 ph_t = armGetSystemTick();
+    int eligible = g_xlate_mode && g_x.valid && g_state_valid && g_state_cache && g_x.sv == pica_state_version &&
+                   g_x.lutv == pica_lut_version && g_x.progv == pica_program_version && g_x.gxs == g_gx_serial && g_x.scale == g_scale &&
+                   g_x.cva == cva && g_x.dva == dva && g_x.W == W && g_x.H == H;
+    unsigned f_entry = g_flushes;
+    int fast = eligible && g_xlate_mode == 1;
+    // the values (textures, combiner constants, lights) too: then nothing is derived again
+    int vals_same = fast && g_x.valv == pica_value_version;
+
     // ---- phase A: everything that may flush (surface and texture uploads, readbacks)
     Surf* cs = 0, *ds = 0;
     DkImage* tex[3] = {0, 0, 0};
+    int full_a = !fast;
+    if (fast) {
+        cs = g_x.cs; ds = g_x.ds;
+        if (vals_same) { tex[0] = g_x.tex[0]; tex[1] = g_x.tex[1]; tex[2] = g_x.tex[2]; }
+        else {   // the same structure with new values: only the textures are looked up again
+            unsigned f0 = g_flushes;
+            for (int u = 0; u < 3; u++) {
+                tex[u] = 0;
+                if ((r[0x80] >> u) & 1) {
+                    u32 dim = r[k_texregs[u][1]];
+                    tex[u] = tex_get(r[k_texregs[u][3]] << 3, r[k_texregs[u][4]] & 0xF, (dim >> 16) & 0x7FF, dim & 0x7FF);
+                }
+            }
+            // a flush (a texture cache restart may have dropped what was looked up first): the
+            // whole of phase A again, and everything bound again
+            if (g_flushes != f0) { fast = 0; vals_same = 0; full_a = 1; }
+        }
+    }
+    if (full_a)
     for (int attempt = 0; attempt < 2; attempt++) {
         unsigned f0 = g_flushes;
         cs = surf_get(cva, W, H, (r[0x117] >> 16) & 7, 0);
@@ -1189,6 +1267,7 @@ static int dk_draw(int indexed) {
         if (g_flushes == f0) break;   // nothing moved under us
     }
 
+    PH(0);
     // ---- phase B: the draw's own data, in one piece of the dynamic area
     u32 ib = r[0x227], base = r[0x200] << 3;
     u32 first = r[0x22A], lo = first, hi = first + n - 1;
@@ -1214,7 +1293,10 @@ static int dk_draw(int indexed) {
     pica_vertex_layout(lo, count, vsrc, vcp, &ncp, &vbytes);
     if (!vbytes) vbytes = 16;
     u32 need = vbytes + n * 2 + (4096 + 128) * 4 + 1024 + 4 * 256;
+    unsigned fl0 = g_flushes;
     dyn_reserve(need);
+    if (fast && g_flushes != fl0) fast = 0;   // a new list: its descriptors and binds are made again
+    if (!fast) vals_same = 0;
     u32 voff = dyn_alloc(vbytes, 256);
     MSR_PERF_BEGIN(PERF_VERTEX);
     for (u32 k = 0; k < ncp; k++) memcpy(g_dyn_cpu + voff + vcp[k].dst, g_mem + vcp[k].src, vcp[k].bytes);
@@ -1236,13 +1318,14 @@ static int dk_draw(int indexed) {
         memcpy(g_dyn_cpu + po + 4096 * 4, g_pica.vs.swizzle, 128 * 4);
         g_program_addr = g_dyn_gpu + po;
     }
+    PH(1);
     int shared = g_desc_shared && g_desc_mem;
     DkImageDescriptor idesc_tmp[4];
     DkSamplerDescriptor sdesc_tmp[4];
-    u32 doff = shared ? 0 : dyn_alloc(4 * sizeof(DkImageDescriptor) + 4 * sizeof(DkSamplerDescriptor), 64);
+    u32 doff = shared || vals_same ? (vals_same ? g_x.doff : 0) : dyn_alloc(4 * sizeof(DkImageDescriptor) + 4 * sizeof(DkSamplerDescriptor), 64);
     DkImageDescriptor* idesc = shared ? idesc_tmp : (DkImageDescriptor*)(g_dyn_cpu + doff);
     DkSamplerDescriptor* sdesc = shared ? sdesc_tmp : (DkSamplerDescriptor*)(g_dyn_cpu + doff + 4 * sizeof(DkImageDescriptor));
-    for (int u = 0; u < 4; u++) {
+    for (int u = 0; u < 4 && !vals_same; u++) {
         DkImage* im = u < 3 ? tex[u] : &g_lut_img;
         DkSampler smp;
         dkSamplerDefaults(&smp);
@@ -1263,7 +1346,8 @@ static int dk_draw(int indexed) {
     }
 
     u32 islot[4] = {0, 1, 2, 3}, sslot[4] = {0, 1, 2, 3};
-    if (shared) {   // the shared pool: a slot per distinct descriptor
+    if (vals_same) { memcpy(islot, g_x.islot, sizeof islot); memcpy(sslot, g_x.sslot, sizeof sslot); }
+    else if (shared) {   // the shared pool: a slot per distinct descriptor
         if (g_desc_img_n + 4 > DESC_N || g_desc_smp_n + 4 > DESC_N) {   // full: start over once the GPU is idle
             flush(1);
             g_desc_img_n = g_desc_smp_n = 0;
@@ -1287,6 +1371,10 @@ static int dk_draw(int indexed) {
         if (g_desc_written != written0) g_desc_inval = 1;
     }
 
+    PH(2);
+    // a flush since the start of this draw (a full descriptor pool starts over with flush(1)): the
+    // new list has none of the kept binds
+    if (fast && g_flushes != f_entry) { fast = 0; vals_same = 0; }
     // ---- phase C: commands
     ts_mark(TS_DRAW);
     if (g_bound_color != cs || g_bound_depth != ds) {
@@ -1320,6 +1408,7 @@ static int dk_draw(int indexed) {
         }
         g_state_valid = 0;   // the clear bound its own scissor and color mask
     }
+    if (fast && !g_state_valid) { fast = 0; vals_same = 0; }   // the target bound again or cleared: everything bound again
     DkBufExtents sb[2] = {{g_program_addr, (4096 + 128) * 4}, {g_dyn_gpu + voff, (vbytes + 3) & ~3u}};
     dkCmdBufBindStorageBuffers(g_cmd, DkStage_Vertex, 0, sb, 2);
     struct {
@@ -1352,6 +1441,7 @@ static int dk_draw(int indexed) {
     if (cache && !memcmp(last_vs, &vs, sizeof vs)) g_state_pushes_skipped++;
     else { dkCmdBufPushConstants(g_cmd, ubo, VS_UBO_SIZE, 0, sizeof vs, &vs); memcpy(last_vs, &vs, sizeof vs); }
     struct { u32 regs[352]; float depth[4]; } fs;
+    if (!vals_same) {
     memcpy(fs.regs, r + 0x80, sizeof fs.regs);
     fs.depth[0] = pica_f24(r[0x4D]); fs.depth[1] = pica_f24(r[0x4E]); fs.depth[2] = (r[0x6D] & 1) ? 0.f : 1.f; fs.depth[3] = 0;
     if (cache && !memcmp(last_fs, &fs, sizeof fs)) g_state_pushes_skipped++;
@@ -1365,12 +1455,18 @@ static int dk_draw(int indexed) {
         u32 first = (r[0x8F] & 1) ? 0 : FSC_AMBIENT;
         dkCmdBufPushConstants(g_cmd, ubo + FSC_UBO_OFF, FSC_UBO_SIZE, first * 16, (FSC_N - first) * 16, fsc[first]);
     }
+    }
     if (!cache) {
         DkBufExtents ub0 = {ubo, VS_UBO_SIZE}, ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE}, ub2 = {ubo + FSC_UBO_OFF, FSC_UBO_SIZE};
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub0, 1);
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 2, &ub2, 1);
     }
+    PH(3);
+    DkShader const* sh[2] = {0, 0};
+    int ez = 0;
+    u64 state_hash = 0;
+    if (!vals_same) {   // descriptors and textures bound (new values, or a full derivation)
     if (shared && g_tex_written) {   // see g_tex_written
         dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         g_tex_written = 0;
@@ -1393,7 +1489,10 @@ static int dk_draw(int indexed) {
     DkResHandle th[4];
     for (int u = 0; u < 4; u++) th[u] = dkMakeTextureHandle(islot[u], sslot[u]);
     dkCmdBufBindTextures(g_cmd, DkStage_Fragment, 0, th, 4);
-
+    }
+    PH(4);
+    if (fast) { sh[0] = g_x.sh[0]; sh[1] = g_x.sh[1]; ez = g_x.ez; }
+    else {
     DkRasterizerState rs;
     dkRasterizerStateDefaults(&rs);
     rs.frontFace = DkFrontFace_CCW;
@@ -1439,8 +1538,7 @@ static int dk_draw(int indexed) {
         dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, r[0x115] ? (u8)(st >> 8) : 0, (u8)(st >> 16), (u8)(st >> 24));
     float vw = pica_f24(r[0x41]), vh = pica_f24(r[0x43]);
     s32 vx = (s32)(r[0x68] << 22) >> 22, vy = (s32)((r[0x68] >> 16) << 22) >> 22;
-    int ez = 0;
-    DkShader const* sh[2] = {vs_select(), fs_select(&ez)};
+    sh[0] = vs_select(); sh[1] = fs_select(&ez);
     if (!sh[1]) return 1;   // its fragment shader is still compiling: this draw sits out
     if (g_gpu_test == 2 && g_flat_fsh) { sh[1] = g_flat_fsh; ez = 0; }   // GPU test: pixel cost taken out
     DkViewport vp = {(float)vx, (float)vy, 2 * vw, 2 * vh, 0.0f, 1.0f};
@@ -1466,6 +1564,44 @@ static int dk_draw(int indexed) {
     }
     { static DkScissor last; if (cache && !memcmp(&last, &sc, sizeof sc)) g_state_binds_skipped++; else { dkCmdBufSetScissors(g_cmd, 0, &sc, 1); last = sc; } }
     { static DkShader const* last[2]; if (cache && last[0] == sh[0] && last[1] == sh[1]) g_state_binds_skipped++; else { dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, sh, 2); last[0] = sh[0]; last[1] = sh[1]; } }
+    state_hash = hash_bytes(&rs, sizeof rs) ^ (hash_bytes(&cst, sizeof cst) * 3) ^ (hash_bytes(&bs, sizeof bs) * 5) ^ ((u64)kc * 7) ^
+                 (hash_bytes(&cw, sizeof cw) * 11) ^ (hash_bytes(&dss, sizeof dss) * 13) ^ (hash_bytes(&vp, sizeof vp) * 17) ^
+                 (hash_bytes(&sc, sizeof sc) * 19);
+    }
+    if (eligible && g_xlate_mode == 2) {   // Check: the full derivation must equal the kept translation
+        g_x_checked++;
+        const char* what = cs != g_x.cs ? "render target" : ds != g_x.ds ? "depth buffer" :
+                           (g_x.valv == pica_value_version && (tex[0] != g_x.tex[0] || tex[1] != g_x.tex[1] || tex[2] != g_x.tex[2])) ? "textures" :
+                           (sh[0] != g_x.sh[0] || sh[1] != g_x.sh[1]) ? "shaders" : ez != g_x.ez ? "early depth" :
+                           state_hash != g_x.state_hash ? "render state" : 0;
+        if (what) {
+            g_x_bad++;
+            if (g_x_logged < 20) { g_x_logged++; msr_receipt("draw state check: %s differs from the kept translation", what); }
+        }
+    }
+    if (fast) {
+        g_x_fast++;
+        if (!vals_same) {   // new values kept for the next draw
+            g_x_values++;
+            if (tex_reads_target(r, tex, cs, ds)) g_x.valid = 0;
+            g_x.valv = pica_value_version;
+            g_x.tex[0] = tex[0]; g_x.tex[1] = tex[1]; g_x.tex[2] = tex[2];
+            g_x.doff = doff;
+            memcpy(g_x.islot, islot, sizeof islot); memcpy(g_x.sslot, sslot, sizeof sslot);
+        }
+    } else {
+        g_x_full++;
+        g_x.valid = !tex_reads_target(r, tex, cs, ds);
+        g_x.sv = pica_state_version; g_x.valv = pica_value_version; g_x.lutv = pica_lut_version; g_x.progv = pica_program_version;
+        g_x.gxs = g_gx_serial; g_x.scale = g_scale;
+        g_x.cva = cva; g_x.dva = dva; g_x.W = W; g_x.H = H;
+        g_x.cs = cs; g_x.ds = ds;
+        g_x.tex[0] = tex[0]; g_x.tex[1] = tex[1]; g_x.tex[2] = tex[2];
+        g_x.doff = doff;
+        memcpy(g_x.islot, islot, sizeof islot); memcpy(g_x.sslot, sslot, sizeof sslot);
+        g_x.sh[0] = sh[0]; g_x.sh[1] = sh[1]; g_x.ez = ez; g_x.state_hash = state_hash;
+    }
+    PH(5);
     u32 mode = (r[0x25E] >> 8) & 3;
     DkPrimitive prim = mode == 1 ? DkPrimitive_TriangleStrip : mode == 2 ? DkPrimitive_TriangleFan : DkPrimitive_Triangles;
     if (g_gpu_test == 1) {}   // GPU test: everything but the draw itself
@@ -1475,17 +1611,19 @@ static int dk_draw(int indexed) {
         GPU_WORK();
     } else { dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0); GPU_WORK(); }
     g_state_valid = 1;   // what this list has bound is now known (state uploads: on change)
-    if (r[0x113] && ((dm >> 8) & 0xF)) cs->gpu_dirty = 1;
+    if (r[0x113] && ((r[0x107] >> 8) & 0xF)) cs->gpu_dirty = 1;
     surf_written(cs);
+    PH(6);
     if (++g_draws_since_flush >= 256) flush(0);
     return 1;
 }
 
 // ---- hooks from the GSP side ------------------------------------------------------------------------
 
-static void dk_sync(u32 a, u32 n) { if (n) sync_range(a, n); }
+static void dk_sync(u32 a, u32 n) { g_gx_serial++; if (n) sync_range(a, n); }
 
 static void dk_invalidate(u32 a, u32 n) {
+    g_gx_serial++;   // Option A: a translated draw state is not used across this
     g_why = WHY_CPU_WRITE;
     if (n && in_vram(a, n)) {   // the CPU wrote VRAM: the GPU's copy takes it
         vram_will_write(a, n);
@@ -1506,6 +1644,7 @@ static void dk_invalidate(u32 a, u32 n) {
 }
 
 static void dk_fill(u32 start, u32 end, u32 value, u32 width) {
+    g_gx_serial++;
     // a fill that covers a whole surface becomes a GPU clear; anything else is re-uploaded later
     for (int k = 0; k < MAX_SURF; k++) {
         Surf* s = &g_surf[k];
@@ -1678,6 +1817,7 @@ unsigned dkr_hires_count(void) { unsigned n = g_hires_made; g_hires_made = 0; re
 // GX commands on VRAM, done on the GPU (pica_gx_hook): see hle_hid_gsp.c for the command words.
 static const u32 k_fb_bytes[8] = {4, 3, 2, 2, 2, 4, 4, 4};
 static int dk_gx(int op, const u32* d) {
+    g_gx_serial++;
     if (op == 2) {   // fill: start, end, value, width
         u32 start = d[0], end = d[1], value = d[2], width = d[3];
         if (!in_vram(start, end - start) || (start & 3) || (end & 3)) return 0;
@@ -1820,6 +1960,7 @@ static u64 g_pace_wait_ns, g_pace_wait_max_ns;
 void dkr_set_pacing(int on) { g_pacing = on; }
 void dkr_pace_stats(u64* total_ns, u64* max_ns) { *total_ns = g_pace_wait_ns; *max_ns = g_pace_wait_max_ns; g_pace_wait_ns = g_pace_wait_max_ns = 0; }
 static void dk_latch(int screen) {
+    g_gx_serial++;
     if (screen == 0) {   // test12c: which framebuffers are left and right eyes (hires_capture)
         typedef struct { u32 left, right, stride, format; unsigned swaps; } MsrFramebuffer;   // os/hle_hid_gsp.c
         extern MsrFramebuffer msr_fb[2];
@@ -1912,7 +2053,7 @@ static int g_force_vs_interp, g_force_fs_general;
 // Comparison switches for tests: run every draw on the interpreter vertex shader and/or the general
 // fragment shader, as test builds 1 and 2 did.
 static volatile unsigned g_force_version;
-void dkr_force_general(int vs, int fs) { g_force_vs_interp = vs; g_force_fs_general = fs; g_force_version++; }
+void dkr_force_general(int vs, int fs) { g_x.valid = 0; g_force_vs_interp = vs; g_force_fs_general = fs; g_force_version++; }
 
 // The pack, from memory (built into msr.nro). new_path and fs_new_path collect missing configurations.
 void dkr_load_pack(const u8* data, size_t size, const char* new_path, const char* fs_new_path) {

@@ -29,13 +29,39 @@ int msr_mem_init(void) {
 #if defined(__SWITCH__)
     // switch-test8: the search picks random spots in the stack region and sometimes found none
     // (the port quit to the home menu now and then at launch, run007). Asked again a few times.
-    for (int attempt = 0; attempt < 16 && !g_mem; attempt++) {
+    for (int attempt = 0; attempt < 64 && !g_mem; attempt++) {   // test13: 64 tries (16 failed in run023)
         virtmemLock();
         g_mem = (u8*)virtmemFindStack(NX_WINDOW, 0x10000);
         if (g_mem) virtmemAddReservation(g_mem, NX_WINDOW);
         virtmemUnlock();
         if (!g_mem) svcSleepThread(10000000);
         else if (attempt) msr_receipt("memory: guest window reserved on try %d", attempt + 1);
+    }
+    if (!g_mem) {
+        // test13 (run023 failed all 16 random tries): walk the stack region in order for a free
+        // stretch with room for the window and a guard on each side, and say what the region held
+        u64 base = 0, size = 0, largest = 0, at = 0;
+        svcGetInfo(&base, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&size, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+        virtmemLock();
+        for (u64 a = base; a < base + size;) {
+            MemoryInfo mi; u32 pi;
+            if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !mi.size) break;
+            u64 end = mi.addr + mi.size;
+            if (end > base + size) end = base + size;
+            if (mi.type == MemType_Unmapped) {
+                u64 lo = (mi.addr < base ? base : mi.addr) + 0x10000, hi = end > 0x10000 ? end - 0x10000 : 0;
+                lo = (lo + 0xFFFF) & ~0xFFFFull;
+                if (hi > lo && hi - lo > largest) largest = hi - lo;
+                if (!at && hi > lo && hi - lo >= NX_WINDOW) at = lo;
+            }
+            a = end;
+        }
+        // not reserved here: the walk cannot see libnx reservations that are not mapped yet, which is
+        // the likely reason a free-looking stretch was refused (review of test13); this only says why
+        virtmemUnlock();
+        msr_receipt("memory: random search failed; stack region %llX bytes at %llX, largest unmapped stretch %llX bytes%s",
+                    (unsigned long long)size, (unsigned long long)base, (unsigned long long)largest, at ? " (big enough, so it is reserved by something)" : " (too small)");
     }
 #elif defined(_WIN32)
     g_mem = (u8*)VirtualAlloc(NULL, (SIZE_T)1 << 32, MEM_RESERVE, PAGE_NOACCESS);
