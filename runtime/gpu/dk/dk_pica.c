@@ -53,6 +53,12 @@ static u8* g_rb_cpu;
 static DkGpuAddr g_rb_gpu;
 static DkCmdBuf g_cmd;
 static DkShader g_vsh, g_fsh, g_test_vsh;
+static unsigned g_img_epoch;   // test14: moves whenever an image is set up (kept descriptors go)
+#define IMG_INIT(...) (g_img_epoch++, dkImageInitialize(__VA_ARGS__))
+static void xc_clear(void);   // test14: kept structure translations go
+static volatile unsigned g_force_version;
+static unsigned g_fs_near;   // draws on a close match while their shader compiled (per report)
+static unsigned g_fs_hits, g_fs_misses, g_ez_draws, g_fs_waits;
 static u8* g_dyn_cpu;
 static DkGpuAddr g_dyn_gpu;
 static u32 g_dyn_pos, g_img_pos, g_tex_pos = SURF_REGION;
@@ -664,6 +670,7 @@ static void surf_readback(Surf* s) {
 static u32 g_img_floor;
 static void surf_reset_all(void) {
     g_x.valid = 0;   // Option A: kept surfaces go
+    xc_clear();
     g_why = WHY_RESET;
     for (int k = 0; k < MAX_SURF; k++)
         if (g_surf[k].used && g_surf[k].gpu_dirty) surf_readback(&g_surf[k]);
@@ -699,7 +706,7 @@ static Surf* surf_get(u32 addr, u32 w, u32 h, u32 fmt, int depth) {
     if (off == ~0u) { surf_reset_all(); s = &g_surf[0]; off = img_alloc(&lay); }
     if (off == ~0u) return 0;
     memset(s, 0, sizeof *s);
-    dkImageInitialize(&s->img, &lay, g_img, off);
+    IMG_INIT(&s->img, &lay, g_img, off);
     s->used = 1;
     s->addr = addr; s->w = w; s->h = h; s->fmt = fmt; s->depth = depth;
     s->bytes = bytes;
@@ -813,7 +820,7 @@ static int shadow_image(DkImage* img, u32 off, u32 w, u32 h, u32 room) {
     lm.dimensions[1] = h;
     dkImageLayoutInitialize(&lay, &lm);
     if (dkImageLayoutGetSize(&lay) > room || (off & (dkImageLayoutGetAlignment(&lay) - 1))) return 0;
-    dkImageInitialize(img, &lay, g_shadow_mem, off);
+    IMG_INIT(img, &lay, g_shadow_mem, off);
     return 1;
 }
 // A texture copy just done (its VRAM write recorded): input d[0], output d[1], size, input row
@@ -990,7 +997,7 @@ static void tex_create(Tex* t, u32 w, u32 h) {
         g_tex_pos = SURF_REGION;
         off = img_alloc_in(&g_tex_pos, IMG_SIZE, &lay);
     }
-    dkImageInitialize(&t->img, &lay, g_img, off);
+    IMG_INIT(&t->img, &lay, g_img, off);
 }
 
 static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
@@ -1191,6 +1198,141 @@ static DkWrapMode wrap(u32 m) {
 static const u32 k_texregs[3][5] = {{0x81, 0x82, 0x83, 0x85, 0x8E}, {0x91, 0x92, 0x93, 0x95, 0x96}, {0x99, 0x9A, 0x9B, 0x9D, 0x9E}};
 
 
+// ---- test14: kept structure translations -----------------------------------------------------------
+// everything a translation is derived from besides the structure registers (raw, compared in full)
+typedef struct { u64 shash, vkey; u32 cva, dva, W, H, sw, sh, dsf, fv, gt, pad; } XKey;
+typedef struct {
+    XKey k;
+    u64 key;
+    DkShader const* sh[2];
+    int ez, standin;
+    DkRasterizerState rs; DkColorState cst; DkBlendState bs; u32 kc;
+    DkColorWriteState cw; DkDepthStencilState dss; DkViewport vp; DkScissor sc;
+    u64 state_hash;
+} XEnt;
+#define XC_N 2048
+static XEnt g_xc[XC_N];
+static unsigned g_xc_hits, g_xc_builds;
+static unsigned g_draws_total;   // draws recorded (the receipt's per draw time)
+unsigned dkr_draw_total(void) { unsigned n = g_draws_total; g_draws_total = 0; return n; }
+void dkr_xc_stats(unsigned out[2]) { out[0] = g_xc_hits; out[1] = g_xc_builds; g_xc_hits = g_xc_builds = 0; }
+static void xc_clear(void) { memset(g_xc, 0, sizeof g_xc); }
+static XEnt* xc_find(const XKey* k, u64 key) {
+    XEnt* e = &g_xc[key % XC_N];
+    if (e->key == key && !memcmp(&e->k, k, sizeof *k)) return e;
+    e = &g_xc[(key >> 17) % XC_N];
+    return e->key == key && !memcmp(&e->k, k, sizeof *k) ? e : 0;
+}
+static void xc_put(const XKey* k, u64 key, const XEnt* v) {
+    XEnt* a = &g_xc[key % XC_N], *b = &g_xc[(key >> 17) % XC_N];
+    XEnt* d = !a->key || (a->key == key && !memcmp(&a->k, k, sizeof *k)) ? a
+            : !b->key || (b->key == key && !memcmp(&b->k, k, sizeof *k)) ? b : ((key >> 40) & 1 ? a : b);
+    *d = *v;
+    d->k = *k;
+    d->key = key;
+}
+static int g_sel_standin;   // fs_select handed out a close match (set on the graphics thread only)
+// The draw's shaders and render state from the registers (what dk_draw did inline before test14).
+// 0: the fragment shader is still compiling and the draw sits out.
+static int xc_build(XEnt* e, const u32* r, Surf* cs, Surf* ds, u32 W, u32 H, int gt) {
+    memset(e, 0, sizeof *e);
+    dkRasterizerStateDefaults(&e->rs);
+    e->rs.frontFace = DkFrontFace_CCW;
+    u32 cull = r[0x40] & 3;
+    e->rs.cullMode = cull == 1 ? DkFace_Front : cull == 2 ? DkFace_Back : DkFace_None;
+    dkColorStateDefaults(&e->cst);
+    int blend = (r[0x100] >> 8) & 1;
+    e->cst.blendEnableMask = blend ? 1 : 0;
+    e->cst.logicOp = blend ? DkLogicOp_Copy : logic_op(r[0x102]);
+    dkBlendStateDefaults(&e->bs);
+    u32 bf = r[0x101];
+    e->bs.colorBlendOp = blend_op(bf);
+    e->bs.alphaBlendOp = blend_op(bf >> 8);
+    e->bs.srcColorBlendFactor = blend_factor(bf >> 16);
+    e->bs.dstColorBlendFactor = blend_factor(bf >> 20);
+    e->bs.srcAlphaBlendFactor = blend_factor(bf >> 24);
+    e->bs.dstAlphaBlendFactor = blend_factor(bf >> 28);
+    e->kc = r[0x103];
+    u32 dm = r[0x107];
+    dkColorWriteStateDefaults(&e->cw);
+    dkColorWriteStateSetMask(&e->cw, 0, r[0x113] ? ((dm >> 8) & 0xF) : 0);
+    dkDepthStencilStateDefaults(&e->dss);
+    e->dss.depthTestEnable = ds != 0;
+    e->dss.depthWriteEnable = ds && ((dm >> 12) & 1) && r[0x115];
+    e->dss.depthCompareOp = (dm & 1) ? cmp_op(dm >> 4) : DkCompareOp_Always;
+    u32 st = r[0x105], so = r[0x106];
+    e->dss.stencilTestEnable = ds && (st & 1) && ds->fmt == 3;
+    e->dss.stencilFrontCompareOp = e->dss.stencilBackCompareOp = cmp_op(st >> 4);
+    e->dss.stencilFrontFailOp = e->dss.stencilBackFailOp = stencil_op(so);
+    e->dss.stencilFrontDepthFailOp = e->dss.stencilBackDepthFailOp = stencil_op(so >> 4);
+    e->dss.stencilFrontPassOp = e->dss.stencilBackPassOp = stencil_op(so >> 8);
+    float vw = pica_f24(r[0x41]), vh = pica_f24(r[0x43]);
+    s32 vx = (s32)(r[0x68] << 22) >> 22, vy = (s32)((r[0x68] >> 16) << 22) >> 22;
+    g_sel_standin = 0;
+    e->sh[0] = vs_select();
+    e->sh[1] = fs_select(&e->ez);
+    if (!e->sh[1]) return 0;
+    // a stand-in (a close match or the general shader while one compiles, the vertex interpreter) is
+    // not kept: the next draw of this structure looks again
+    e->standin = g_sel_standin || e->sh[0] == &g_vsh || e->sh[1] == &g_fsh;
+    if (gt == 2 && g_flat_fsh) { e->sh[1] = g_flat_fsh; e->ez = 0; }   // GPU test: pixel cost taken out
+    e->vp = (DkViewport){(float)vx, (float)vy, 2 * vw, 2 * vh, 0.0f, 1.0f};
+    if (e->ez) {   // the PICA depth mapping in the viewport: depth = offset + (-z/w) * (-scale)
+        float scale = pica_f24(r[0x4D]), offset = pica_f24(r[0x4E]);
+        e->vp.near = offset;
+        e->vp.far = offset - scale;
+    }
+    if (cs->scaled) {   // the scaler: the same picture on the larger image
+        float f = cs->sw / (float)W;
+        e->vp.x *= f; e->vp.y *= f; e->vp.width *= f; e->vp.height *= f;
+    }
+    e->sc = (DkScissor){0, 0, cs->sw, cs->sh};
+    if (r[0x65] & 3) {
+        u32 x0 = r[0x66] & 0x3FF, y0 = (r[0x66] >> 16) & 0x3FF, x1 = r[0x67] & 0x3FF, y1 = (r[0x67] >> 16) & 0x3FF;
+        e->sc = (DkScissor){x0, y0, x1 >= x0 ? x1 - x0 + 1 : 0, y1 >= y0 ? y1 - y0 + 1 : 0};
+        if (cs->scaled) {   // pixel edges at the larger size (1.5x: the start rounds down, the end up)
+            u32 e0x = e->sc.x + e->sc.width, e0y = e->sc.y + e->sc.height;
+            e->sc.x = e->sc.x * cs->sw / W; e->sc.y = e->sc.y * cs->sh / H;
+            e->sc.width = (e0x * cs->sw + W - 1) / W - e->sc.x; e->sc.height = (e0y * cs->sh + H - 1) / H - e->sc.y;
+        }
+    }
+    e->state_hash = hash_bytes(&e->rs, sizeof e->rs) ^ (hash_bytes(&e->cst, sizeof e->cst) * 3) ^ (hash_bytes(&e->bs, sizeof e->bs) * 5) ^ ((u64)e->kc * 7) ^
+                    (hash_bytes(&e->cw, sizeof e->cw) * 11) ^ (hash_bytes(&e->dss, sizeof e->dss) * 13) ^ (hash_bytes(&e->vp, sizeof e->vp) * 17) ^
+                    (hash_bytes(&e->sc, sizeof e->sc) * 19);
+    return 1;
+}
+
+// ---- test14: descriptors built once ------------------------------------------------------------------
+// An image's descriptor depends only on the image; it is kept per DkImage until any image is set up
+// again (g_img_epoch moves in every dkImageInitialize here: a texture slot or render target may be
+// redone at the same address). A sampler's depends only on its filter, wrap and border color.
+#define IDC_N 1024
+typedef struct { const DkImage* im; unsigned epoch; DkImageDescriptor d; } IDesc;
+static IDesc g_idc[IDC_N];
+static unsigned g_idc_hits, g_idc_builds;
+static void image_desc(DkImageDescriptor* out, DkImage* im) {
+    IDesc* c = &g_idc[((uintptr_t)im >> 4) % IDC_N];
+    if (c->im == im && c->epoch == g_img_epoch) { *out = c->d; g_idc_hits++; return; }
+    DkImageView iv;
+    dkImageViewDefaults(&iv, im);
+    dkImageDescriptorInitialize(&c->d, &iv, false, false);
+    c->im = im; c->epoch = g_img_epoch;
+    *out = c->d;
+    g_idc_builds++;
+}
+#define SDC_N 256
+typedef struct { u64 key; int used; DkSamplerDescriptor d; } SDesc;
+static SDesc g_sdc[SDC_N];
+static void sampler_desc(DkSamplerDescriptor* out, const DkSampler* smp) {
+    u64 key = hash_bytes(smp, sizeof *smp);
+    SDesc* c = &g_sdc[key % SDC_N];
+    if (c->used && c->key == key) { *out = c->d; return; }
+    dkSamplerDescriptorInitialize(&c->d, smp);
+    c->key = key; c->used = 1;
+    *out = c->d;
+}
+void dkr_desc_stats(unsigned out[2]) { out[0] = g_idc_hits; out[1] = g_idc_builds; g_idc_hits = g_idc_builds = 0; }
+
 // a texture of this draw that reads the target or depth buffer being drawn (any byte of it)
 static int tex_reads_target(const u32* r, DkImage* const* tex, Surf* cs, Surf* ds) {
     for (int u = 0; u < 3; u++) {
@@ -1328,6 +1470,7 @@ static int dk_draw(int indexed) {
     for (int u = 0; u < 4 && !vals_same; u++) {
         DkImage* im = u < 3 ? tex[u] : &g_lut_img;
         DkSampler smp;
+        memset(&smp, 0, sizeof smp);   // test14: its padding is hashed for the kept descriptors
         dkSamplerDefaults(&smp);
         if (u < 3 && im) {
             u32 par = r[k_texregs[u][2]];
@@ -1339,10 +1482,8 @@ static int dk_draw(int indexed) {
             for (int c = 0; c < 4; c++) smp.borderColor[c].value_f = ((bc >> (8 * c)) & 0xFF) / 255.f;
         }
         if (!im) im = &g_lut_img;   // anything valid; the shader does not read a disabled unit
-        DkImageView iv;
-        dkImageViewDefaults(&iv, im);
-        dkImageDescriptorInitialize(&idesc[u], &iv, false, false);
-        dkSamplerDescriptorInitialize(&sdesc[u], &smp);
+        image_desc(&idesc[u], im);     // test14: built once per image, once per sampler setting
+        sampler_desc(&sdesc[u], &smp);
     }
 
     u32 islot[4] = {0, 1, 2, 3}, sslot[4] = {0, 1, 2, 3};
@@ -1493,80 +1634,48 @@ static int dk_draw(int indexed) {
     PH(4);
     if (fast) { sh[0] = g_x.sh[0]; sh[1] = g_x.sh[1]; ez = g_x.ez; }
     else {
-    DkRasterizerState rs;
-    dkRasterizerStateDefaults(&rs);
-    rs.frontFace = DkFrontFace_CCW;
-    u32 cull = r[0x40] & 3;
-    rs.cullMode = cull == 1 ? DkFace_Front : cull == 2 ? DkFace_Back : DkFace_None;
-    { static DkRasterizerState last; if (cache && !memcmp(&last, &rs, sizeof rs)) g_state_binds_skipped++; else { dkCmdBufBindRasterizerState(g_cmd, &rs); last = rs; } }
-    DkColorState cst;
-    dkColorStateDefaults(&cst);
-    int blend = (r[0x100] >> 8) & 1;
-    cst.blendEnableMask = blend ? 1 : 0;
-    cst.logicOp = blend ? DkLogicOp_Copy : logic_op(r[0x102]);
-    { static DkColorState last; if (cache && !memcmp(&last, &cst, sizeof cst)) g_state_binds_skipped++; else { dkCmdBufBindColorState(g_cmd, &cst); last = cst; } }
-    DkBlendState bs;
-    dkBlendStateDefaults(&bs);
-    u32 bf = r[0x101];
-    bs.colorBlendOp = blend_op(bf);
-    bs.alphaBlendOp = blend_op(bf >> 8);
-    bs.srcColorBlendFactor = blend_factor(bf >> 16);
-    bs.dstColorBlendFactor = blend_factor(bf >> 20);
-    bs.srcAlphaBlendFactor = blend_factor(bf >> 24);
-    bs.dstAlphaBlendFactor = blend_factor(bf >> 28);
-    { static DkBlendState last; if (cache && !memcmp(&last, &bs, sizeof bs)) g_state_binds_skipped++; else { dkCmdBufBindBlendStates(g_cmd, 0, &bs, 1); last = bs; } }
-    u32 kc = r[0x103];
-    { static u32 last; if (cache && last == kc) g_state_binds_skipped++; else { dkCmdBufSetBlendConst(g_cmd, (kc & 0xFF) / 255.f, ((kc >> 8) & 0xFF) / 255.f, ((kc >> 16) & 0xFF) / 255.f, (kc >> 24) / 255.f); last = kc; } }
-    u32 dm = r[0x107];
-    DkColorWriteState cw;
-    dkColorWriteStateDefaults(&cw);
-    dkColorWriteStateSetMask(&cw, 0, r[0x113] ? ((dm >> 8) & 0xF) : 0);
-    { static DkColorWriteState last; if (cache && !memcmp(&last, &cw, sizeof cw)) g_state_binds_skipped++; else { dkCmdBufBindColorWriteState(g_cmd, &cw); last = cw; } }
-    DkDepthStencilState dss;
-    dkDepthStencilStateDefaults(&dss);
-    dss.depthTestEnable = ds != 0;
-    dss.depthWriteEnable = ds && ((dm >> 12) & 1) && r[0x115];
-    dss.depthCompareOp = (dm & 1) ? cmp_op(dm >> 4) : DkCompareOp_Always;
-    u32 st = r[0x105], so = r[0x106];
-    dss.stencilTestEnable = ds && (st & 1) && ds->fmt == 3;
-    dss.stencilFrontCompareOp = dss.stencilBackCompareOp = cmp_op(st >> 4);
-    dss.stencilFrontFailOp = dss.stencilBackFailOp = stencil_op(so);
-    dss.stencilFrontDepthFailOp = dss.stencilBackDepthFailOp = stencil_op(so >> 4);
-    dss.stencilFrontPassOp = dss.stencilBackPassOp = stencil_op(so >> 8);
-    { static DkDepthStencilState last; if (cache && !memcmp(&last, &dss, sizeof dss)) g_state_binds_skipped++; else { dkCmdBufBindDepthStencilState(g_cmd, &dss); last = dss; } }
-    if (dss.stencilTestEnable)
-        dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, r[0x115] ? (u8)(st >> 8) : 0, (u8)(st >> 16), (u8)(st >> 24));
-    float vw = pica_f24(r[0x41]), vh = pica_f24(r[0x43]);
-    s32 vx = (s32)(r[0x68] << 22) >> 22, vy = (s32)((r[0x68] >> 16) << 22) >> 22;
-    sh[0] = vs_select(); sh[1] = fs_select(&ez);
-    if (!sh[1]) return 1;   // its fragment shader is still compiling: this draw sits out
-    if (g_gpu_test == 2 && g_flat_fsh) { sh[1] = g_flat_fsh; ez = 0; }   // GPU test: pixel cost taken out
-    DkViewport vp = {(float)vx, (float)vy, 2 * vw, 2 * vh, 0.0f, 1.0f};
-    if (ez) {   // the PICA depth mapping in the viewport: depth = offset + (-z/w) * (-scale)
-        float scale = pica_f24(r[0x4D]), offset = pica_f24(r[0x4E]);
-        vp.near = offset;
-        vp.far = offset - scale;
+    // test14: one kept translation per structure (shaders, render state), looked up by a hash of
+    // the structure registers and what else they are derived with; built from the registers and
+    // kept when not there (Check: built every time and compared)
+    XEnt built, *xe = 0;
+    XKey xk;
+    u64 skey = 0;
+    int gt = g_gpu_test;   // read once: the menu may change it on the other thread
+    if (g_xlate_mode) {
+        extern u64 pica_structure_hash(void);
+        extern u64 pica_vs_key(void);
+        memset(&xk, 0, sizeof xk);
+        xk.shash = pica_structure_hash(); xk.vkey = pica_vs_key();
+        xk.cva = cva; xk.dva = dva; xk.W = W; xk.H = H; xk.sw = cs->sw; xk.sh = cs->sh;
+        xk.dsf = ds ? ds->fmt + 1 : 0; xk.fv = g_force_version; xk.gt = (u32)gt;
+        skey = hash_bytes(&xk, sizeof xk) | 1;
+        xe = xc_find(&xk, skey);
+        if (xe && g_xlate_mode == 1) g_xc_hits++;
     }
-    if (cs->scaled) {   // the scaler: the same picture on the larger image
-        float f = cs->sw / (float)W;
-        vp.x *= f; vp.y *= f; vp.width *= f; vp.height *= f;
-    }
-    { static DkViewport last; if (cache && !memcmp(&last, &vp, sizeof vp)) g_state_binds_skipped++; else { dkCmdBufSetViewports(g_cmd, 0, &vp, 1); last = vp; } }
-    DkScissor sc = {0, 0, cs->sw, cs->sh};
-    if (r[0x65] & 3) {
-        u32 x0 = r[0x66] & 0x3FF, y0 = (r[0x66] >> 16) & 0x3FF, x1 = r[0x67] & 0x3FF, y1 = (r[0x67] >> 16) & 0x3FF;
-        sc = (DkScissor){x0, y0, x1 >= x0 ? x1 - x0 + 1 : 0, y1 >= y0 ? y1 - y0 + 1 : 0};
-        if (cs->scaled) {   // pixel edges at the larger size (1.5x: the start rounds down, the end up)
-            u32 e0x = sc.x + sc.width, e0y = sc.y + sc.height;
-            sc.x = sc.x * cs->sw / W; sc.y = sc.y * cs->sh / H;
-            sc.width = (e0x * cs->sw + W - 1) / W - sc.x; sc.height = (e0y * cs->sh + H - 1) / H - sc.y;
+    XEnt* e = xe && g_xlate_mode == 1 ? xe : &built;
+    if (e == &built) {
+        if (!xc_build(e, r, cs, ds, W, H, gt)) return 1;   // its fragment shader is still compiling: this draw sits out
+        if (g_xlate_mode) {
+            if (xe && g_xlate_mode == 2 && (xe->sh[0] != e->sh[0] || xe->sh[1] != e->sh[1] || xe->ez != e->ez || xe->state_hash != e->state_hash)) {
+                g_x_bad++;
+                if (g_x_logged < 20) { g_x_logged++; msr_receipt("draw state check: a kept structure translation differs (%s)", xe->state_hash != e->state_hash ? "render state" : "shaders"); }
+            }
+            if (!e->standin && xk.fv == g_force_version) xc_put(&xk, skey, e);
+            g_xc_builds++;
         }
     }
-    { static DkScissor last; if (cache && !memcmp(&last, &sc, sizeof sc)) g_state_binds_skipped++; else { dkCmdBufSetScissors(g_cmd, 0, &sc, 1); last = sc; } }
+    sh[0] = e->sh[0]; sh[1] = e->sh[1]; ez = e->ez;
+    { static DkRasterizerState last; if (cache && !memcmp(&last, &e->rs, sizeof e->rs)) g_state_binds_skipped++; else { dkCmdBufBindRasterizerState(g_cmd, &e->rs); last = e->rs; } }
+    { static DkColorState last; if (cache && !memcmp(&last, &e->cst, sizeof e->cst)) g_state_binds_skipped++; else { dkCmdBufBindColorState(g_cmd, &e->cst); last = e->cst; } }
+    { static DkBlendState last; if (cache && !memcmp(&last, &e->bs, sizeof e->bs)) g_state_binds_skipped++; else { dkCmdBufBindBlendStates(g_cmd, 0, &e->bs, 1); last = e->bs; } }
+    { static u32 last; u32 kc = e->kc; if (cache && last == kc) g_state_binds_skipped++; else { dkCmdBufSetBlendConst(g_cmd, (kc & 0xFF) / 255.f, ((kc >> 8) & 0xFF) / 255.f, ((kc >> 16) & 0xFF) / 255.f, (kc >> 24) / 255.f); last = kc; } }
+    { static DkColorWriteState last; if (cache && !memcmp(&last, &e->cw, sizeof e->cw)) g_state_binds_skipped++; else { dkCmdBufBindColorWriteState(g_cmd, &e->cw); last = e->cw; } }
+    { static DkDepthStencilState last; if (cache && !memcmp(&last, &e->dss, sizeof e->dss)) g_state_binds_skipped++; else { dkCmdBufBindDepthStencilState(g_cmd, &e->dss); last = e->dss; } }
+    if (e->dss.stencilTestEnable) { u32 st = r[0x105]; dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, r[0x115] ? (u8)(st >> 8) : 0, (u8)(st >> 16), (u8)(st >> 24)); }
+    { static DkViewport last; if (cache && !memcmp(&last, &e->vp, sizeof e->vp)) g_state_binds_skipped++; else { dkCmdBufSetViewports(g_cmd, 0, &e->vp, 1); last = e->vp; } }
+    { static DkScissor last; if (cache && !memcmp(&last, &e->sc, sizeof e->sc)) g_state_binds_skipped++; else { dkCmdBufSetScissors(g_cmd, 0, &e->sc, 1); last = e->sc; } }
     { static DkShader const* last[2]; if (cache && last[0] == sh[0] && last[1] == sh[1]) g_state_binds_skipped++; else { dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, sh, 2); last[0] = sh[0]; last[1] = sh[1]; } }
-    state_hash = hash_bytes(&rs, sizeof rs) ^ (hash_bytes(&cst, sizeof cst) * 3) ^ (hash_bytes(&bs, sizeof bs) * 5) ^ ((u64)kc * 7) ^
-                 (hash_bytes(&cw, sizeof cw) * 11) ^ (hash_bytes(&dss, sizeof dss) * 13) ^ (hash_bytes(&vp, sizeof vp) * 17) ^
-                 (hash_bytes(&sc, sizeof sc) * 19);
+    state_hash = e->state_hash;
     }
     if (eligible && g_xlate_mode == 2) {   // Check: the full derivation must equal the kept translation
         g_x_checked++;
@@ -1614,6 +1723,7 @@ static int dk_draw(int indexed) {
     if (r[0x113] && ((r[0x107] >> 8) & 0xF)) cs->gpu_dirty = 1;
     surf_written(cs);
     PH(6);
+    g_draws_total++;
     if (++g_draws_since_flush >= 256) flush(0);
     return 1;
 }
@@ -1710,7 +1820,7 @@ static void hires_setup(void) {
     lm.dimensions[1] = 240 * g_scale / 2;
     dkImageLayoutInitialize(&lay, &lm);
     u32 a = dkImageLayoutGetAlignment(&lay), size = ((u32)dkImageLayoutGetSize(&lay) + a - 1) & ~(a - 1);
-    for (int k = 0; k < HIRES_N; k++) dkImageInitialize(&g_hires_img[k], &lay, g_hires_mem, k * size);
+    for (int k = 0; k < HIRES_N; k++) IMG_INIT(&g_hires_img[k], &lay, g_hires_mem, k * size);
 }
 static volatile int g_dump_req;
 static void dump_all(Surf* src, int slot);
@@ -2052,11 +2162,11 @@ static unsigned g_rt_version;
 static int g_force_vs_interp, g_force_fs_general;
 // Comparison switches for tests: run every draw on the interpreter vertex shader and/or the general
 // fragment shader, as test builds 1 and 2 did.
-static volatile unsigned g_force_version;
 void dkr_force_general(int vs, int fs) { g_x.valid = 0; g_force_vs_interp = vs; g_force_fs_general = fs; g_force_version++; }
 
 // The pack, from memory (built into msr.nro). new_path and fs_new_path collect missing configurations.
 void dkr_load_pack(const u8* data, size_t size, const char* new_path, const char* fs_new_path) {
+    xc_clear();
     snprintf(g_new_path, sizeof g_new_path, "%s", new_path);
     snprintf(g_fs_new_path, sizeof g_fs_new_path, "%s", fs_new_path);
     if (!data || size < 16 || memcmp(data, "MSRVSPK1", 8)) {
@@ -2144,7 +2254,6 @@ static u32 g_near_n, g_near_regs[NEAR_REGS];
 static u64* g_near_key;
 static u32 (*g_near_vals)[NEAR_REGS];
 static u32* g_near_wbuf;
-static unsigned g_fs_near;   // draws on a close match while their shader compiled (per report)
 void dkr_set_fsrec(const u8* rec, size_t size) {
     if (!rec || size < 20) return;
     u32 n = 0;
@@ -2206,13 +2315,11 @@ static const DkShader* nearest_fs(u64 base) {
     return best;
 }
 
-static unsigned g_fs_hits, g_fs_misses;
 // The fragment shader for this draw. *ez is set when it is the early-depth variant (no depth write;
 // the caller gives the viewport the PICA depth mapping instead): only for a z-buffer whose mapping
 // stays inside 0..1. While the configuration is being compiled on the Switch the draw runs on the
 // general shader.
 #define EZ_BIT (1ull << 63)
-static unsigned g_ez_draws, g_fs_waits;
 static const DkShader* fs_select(int* ez) {
     static u64 last_key;
     static int last_ez;
@@ -2258,7 +2365,7 @@ static const DkShader* fs_select(int* ez) {
     if (compile_request(key, 0, want_ez)) {
         last = 0;   // the next draw checks again
         const DkShader* nsh = nearest_fs(base);
-        if (nsh) { g_fs_near++; return nsh; }
+        if (nsh) { g_fs_near++; g_sel_standin = 1; return nsh; }
         g_fs_waits++;
         return &g_fsh;
     }
@@ -2715,7 +2822,7 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     lm.dimensions[0] = 256;
     lm.dimensions[1] = 24;
     dkImageLayoutInitialize(&lay, &lm);
-    dkImageInitialize(&g_lut_img, &lay, g_img, img_alloc(&lay));
+    IMG_INIT(&g_lut_img, &lay, g_img, img_alloc(&lay));
     g_img_floor = g_img_pos;   // render targets go after the lighting tables
 
     pica_draw_hook = dk_draw_timed;
@@ -2748,13 +2855,13 @@ void dkr_selftest(const u8* rec, size_t size, const char* png_path) {
     lm.dimensions[1] = S;
     dkImageLayoutInitialize(&lay, &lm);
     DkImage rt[NI], texi;
-    for (int k = 0; k < NI; k++) dkImageInitialize(&rt[k], &lay, g_img, img_alloc(&lay));
+    for (int k = 0; k < NI; k++) IMG_INIT(&rt[k], &lay, g_img, img_alloc(&lay));
     dkImageLayoutMakerDefaults(&lm, g_dev);
     lm.format = DkImageFormat_RGBA8_Unorm;
     lm.dimensions[0] = S;
     lm.dimensions[1] = S;
     dkImageLayoutInitialize(&tlay, &lm);
-    dkImageInitialize(&texi, &tlay, g_img, img_alloc(&tlay));
+    IMG_INIT(&texi, &tlay, g_img, img_alloc(&tlay));
     {   // a texture with every channel varying, and lighting tables with a slope
         u32 off = dyn_alloc(S * S * 4, 256);
         u8* t = g_dyn_cpu + off;

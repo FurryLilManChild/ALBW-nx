@@ -415,6 +415,17 @@ static const u32 k_fs_regs[][2] = {
     {0x149, 0xF}, {0x159, 0xF}, {0x169, 0xF}, {0x179, 0xF}, {0x189, 0xF}, {0x199, 0xF}, {0x1A9, 0xF}, {0x1B9, 0xF},
 };
 
+// test14: a hash of the structure registers (class 1), worked out again only when one changed
+u64 pica_structure_hash(void) {
+    static u64 h;
+    static unsigned ver = ~0u;
+    if (ver == pica_state_version) return h;
+    ver = pica_state_version;
+    const u32* r = g_pica.reg;
+    u64 x = 1469598103934665603ull;
+    for (u32 id = 0; id < PICA_REGS; id++) if (g_state_reg[id] == 1) x = (x ^ r[id]) * 1099511628211ull;
+    return h = x ? x : 1;
+}
 static void state_regs_init(void) {
     static int done;
     if (done) return;

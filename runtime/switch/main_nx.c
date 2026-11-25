@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test13"
+#define MSR_VERSION "0.0.1 test14"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -897,7 +897,7 @@ int main(int argc, char** argv) {
                 unsigned dkr_fs_near_stat(void);
                 unsigned nr = dkr_fs_near_stat();
                 msr_receipt("  fragment shaders: %u draws specialized, %u on the general one, %u on a close match and %u on the general one while compiling", h, m, nr, wt);
-                unsigned fs_draws = h + m + wt + nr;
+                unsigned fs_draws = h + m + wt + nr; (void)fs_draws;
                 void dkr_compile_stats(unsigned* compiled, unsigned* avg_ms, unsigned* max_ms, unsigned* pending);
                 unsigned cc, ca, cm, cp;
                 dkr_compile_stats(&cc, &ca, &cm, &cp);
@@ -911,8 +911,10 @@ int main(int argc, char** argv) {
                     unsigned dw, ps, bsk;
                     dkr_draw_stats(&dw, &ps, &bsk);
                     extern int g_gpu_test_mode;
+                    unsigned dkr_draw_total(void);
+                    unsigned dn = dkr_draw_total();   // test14: every draw recorded (fragment shader lookups skip kept translations)
                     msr_receipt("  per draw: %.1f us of GPU time over %u draws (texture bindings %s, state uploads %s, GPU test %s); %u descriptors written, %u uniform uploads and %u state binds skipped",
-                                fs_draws ? gd * 1000.0 / fs_draws : 0.0, fs_draws, g_set.desc_per_draw ? "per draw" : "shared",
+                                dn ? gd * 1000.0 / dn : 0.0, dn, g_set.desc_per_draw ? "per draw" : "shared",
                                 g_set.state_every ? "every draw" : "on change",
                                 g_gpu_test_mode == 0 ? "off" : g_gpu_test_mode == 1 ? "skip draws" : "flat pixels", dw, ps, bsk);
                     unsigned dkr_tex_wait_stat(void);
@@ -969,8 +971,13 @@ int main(int argc, char** argv) {
                         dkr_draw_phases(dp);
                         msr_receipt("  recording draws by step: surfaces and textures %u ms, vertex and index data %u ms, descriptors %u ms, uniform pushes %u ms, descriptor binds %u ms, shaders and render state %u ms, draw command %u ms",
                                     dp[0], dp[1], dp[2], dp[3], dp[4], dp[5], dp[6]);
-                        msr_receipt("  draw state: %u draws used a kept translation (%u of them with new textures or constants), %u derived in full; %u checked, %u differed",
-                                    xs[0], xs[4], xs[1], xs[2], xs[3]);
+                        void dkr_xc_stats(unsigned out[2]);
+                        void dkr_desc_stats(unsigned out[2]);
+                        unsigned xc[2], dc[2];
+                        dkr_xc_stats(xc);
+                        dkr_desc_stats(dc);
+                        msr_receipt("  draw state: %u draws used the draw before's translation (%u of them with new textures or constants), %u did not; of those, %u found a kept structure translation and %u built one; %u checked, %u differed; image descriptors %u kept, %u built",
+                                    xs[0], xs[4], xs[1], xc[0], xc[1], xs[2], xs[3], dc[0], dc[1]);
                     }
                     {
                         void dkr_pic_refusals(unsigned out[6]);
