@@ -241,6 +241,13 @@ static u64 g_desc_img_hash[DESC_N], g_desc_smp_hash[DESC_N];
 static int g_desc_bound;      // the shared pool is bound in this command list
 static int g_desc_reset;      // the pool was reset: invalidate the GPU's descriptor caches first
 static int g_desc_inval;      // new slots were written: invalidate before the next texture bind
+// switch-test10: an image the draws sample was written (a texture or render target upload, the
+// lighting tables, a draw into another render target). With per-draw descriptor sets the rebinding
+// made the GPU wait and drop its texture caches on every draw, which hid the missing wait; with the
+// shared pool a draw could sample a texture before its upload finished (the file select banner
+// lost letters from frame to frame). The next draw now waits for that write first.
+static int g_tex_written;
+static unsigned g_tex_waits;   // per report
 static int g_state_valid;     // the cached state below matches what this command list last bound
 static unsigned g_desc_written, g_state_pushes_skipped, g_state_binds_skipped;
 static u64 hash_bytes(const void* p, size_t n) {
@@ -254,6 +261,7 @@ void dkr_draw_stats(unsigned* desc_written, unsigned* push_skipped, unsigned* bi
     *desc_written = g_desc_written; *push_skipped = g_state_pushes_skipped; *bind_skipped = g_state_binds_skipped;
     g_desc_written = g_state_pushes_skipped = g_state_binds_skipped = 0;
 }
+unsigned dkr_tex_wait_stat(void) { unsigned v = g_tex_waits; g_tex_waits = 0; return v; }
 #define GPU_WORK() (g_clean = 0)
 static void gpu_barrier(void) {
     g_barriers_asked++;
@@ -403,6 +411,7 @@ static void surf_upload(Surf* s) {
     DkImageRect r = {0, 0, 0, s->w, s->h, 1};
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &v, &r, 0);
     GPU_WORK();
+    g_tex_written = 1;
     s->cpu_dirty = 0;
     MSR_PERF_END(PERF_SURF_UPLOAD);
 }
@@ -816,6 +825,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     DkImageRect r = {0, 0, 0, w, h, 1};
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     GPU_WORK();
+    g_tex_written = 1;
     return &hit->img;
 }
 
@@ -830,6 +840,7 @@ static void lut_update(void) {
     DkImageRect r = {0, 0, 0, 256, 24, 1};
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     GPU_WORK();
+    g_tex_written = 1;
 }
 
 // ---- submission ----------------------------------------------------------------------------------
@@ -1083,6 +1094,7 @@ static int dk_draw(int indexed) {
         if (ds) dkImageViewDefaults(&dv, &ds->img);
         dkCmdBufBindRenderTarget(g_cmd, &cv, ds ? &dv : NULL);
         g_state_valid = 0;   // a new render target: viewport, scissor and the rest bound again
+        g_tex_written = 1;   // the target drawn so far may be sampled from now on
         g_bound_color = cs;
         g_bound_depth = ds;
     }
@@ -1146,6 +1158,11 @@ static int dk_draw(int indexed) {
         DkBufExtents ub0 = {ubo, VS_UBO_SIZE}, ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE};
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub0, 1);
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
+    }
+    if (shared && g_tex_written) {   // see g_tex_written
+        dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        g_tex_written = 0;
+        g_tex_waits++;
     }
     if (shared) {
         if (g_desc_reset) { g_desc_reset = 0; g_desc_bound = 0; g_desc_inval = 1; }

@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test10"
+#define MSR_VERSION "0.0.1 test10b"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -914,6 +914,8 @@ int main(int argc, char** argv) {
                                 fs_draws ? gd * 1000.0 / fs_draws : 0.0, fs_draws, g_set.desc_per_draw ? "per draw" : "shared",
                                 g_set.state_every ? "every draw" : "on change",
                                 g_gpu_test_mode == 0 ? "off" : g_gpu_test_mode == 1 ? "skip draws" : "flat pixels", dw, ps, bsk);
+                    unsigned dkr_tex_wait_stat(void);
+                    msr_receipt("  shared bindings: %u waits for a texture or render target write before a draw", dkr_tex_wait_stat());
                 }
                 {   // switch-test5: where waits went
                     u64 dkr_qlock_stat(void);
