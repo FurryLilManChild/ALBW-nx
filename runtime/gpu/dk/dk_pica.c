@@ -1,9 +1,11 @@
 // MSR-nx: the PICA200 renderer on the Switch GPU (deko3d).
 //
 // The game's command lists are read by pica_cmd.c as everywhere; each draw comes here instead of
-// the CPU reference renderer. Vertices are fetched on the CPU into a buffer, the game's vertex
-// program runs on the GPU in an interpreter shader (pica_vsh.glsl), and the fragment pipeline
-// (textures, lighting, combiners, alpha test, PICA depth) runs in pica_fsh.glsl. Fixed-function
+// the CPU reference renderer. Vertices are fetched on the CPU into a buffer; the game's vertex
+// programs are translated to GLSL (vsgen.c, the shader pack), with an interpreter shader
+// (pica_vsh.glsl) only as the fallback; the fragment pipeline (textures, lighting, combiners, alpha
+// test, PICA depth) runs in shaders specialized per configuration (fs_straight.c, the shader pack),
+// with the general pica_fsh.glsl as the fallback while one compiles. Fixed-function
 // state (blending, depth, stencil, culling, viewport, scissor) maps to deko3d state.
 //
 // The 3DS's VRAM (6 MiB at 0x1F000000) lives in Switch GPU memory, and the GX operations on it
@@ -113,6 +115,7 @@ static Surf* g_bound_color;
 static Surf* g_bound_depth;
 
 static const u32 k_bpp[8] = {4, 3, 2, 2, 2, 4, 4, 4};
+static u32 k_bpp_fb(u32 fmt) { return fmt == 0 ? 4 : fmt == 1 ? 3 : 2; }   // framebuffer formats (vram_ops.inc fb_bpp)
 
 static u32 img_alloc_in(u32* pos, u32 limit, DkImageLayout* lay) {
     u32 a = dkImageLayoutGetAlignment(lay), size = (u32)dkImageLayoutGetSize(lay);
@@ -185,7 +188,7 @@ static void encode_color_px(u8* p, u32 fmt, const u8* c) {
 #define VRAM_BASE 0x1F000000u
 #define VRAM_SIZE (6u << 20)
 #define VRAM_PAGES (VRAM_SIZE >> 12)
-enum { K_FILL, K_COPY, K_TRANSFER, K_STORE, K_LOAD, K_TEXDECODE, K_SCREEN, K_TRANSFER_IMG, K_COPY_IMG, K_HIRES, K_TEXUP, K_IMGCOPY, K_DUMP, K_COUNT };
+enum { K_FILL, K_COPY, K_TRANSFER, K_STORE, K_LOAD, K_TEXDECODE, K_SCREEN, K_TRANSFER_IMG, K_COPY_IMG, K_HIRES, K_TEXUP, K_IMGCOPY, K_DUMP, K_FBPIC, K_PICSTORE, K_PICSCREEN, K_COUNT };
 static DkMemBlock g_vram;
 static DkGpuAddr g_vram_gpu;
 static DkShader g_k[K_COUNT];
@@ -292,7 +295,8 @@ void dkr_barrier_stats(unsigned* asked, unsigned* done) {
 // one mark to the next goes to the kind of work that ended at it; time up to a list's first mark
 // is the GPU doing something else (the presenter's lists) or nothing. Read back when the GPU has
 // written the marks, reported every 5 seconds.
-enum { TS_NONE, TS_DRAW, TS_VRAM, TS_START, TS_KINDS };
+// test12: VRAM work split by kind, and the barriers around each kernel as their own kind.
+enum { TS_NONE, TS_DRAW, TS_VRAM, TS_START, TS_V_STORE, TS_V_XFER, TS_V_COPY, TS_V_FILL, TS_V_TEX, TS_V_WAIT, TS_KINDS };
 #define TS_RING 4096
 static DkMemBlock g_ts_mem;
 static u8 g_ts_kind[TS_RING];
@@ -326,25 +330,46 @@ static void ts_collect(void) {
 }
 // GPU milliseconds (per 5 seconds, or whatever the caller's period) in draws, VRAM work, and
 // elsewhere (the presenter's lists, idle), then zeroed.
+static unsigned g_vram_ms[7];   // the last dkr_gpu_times split: stores, transfers, copies, fills, textures, waits, other
+void dkr_vram_times(unsigned out[7]) { memcpy(out, g_vram_ms, sizeof g_vram_ms); }
 void dkr_gpu_times(unsigned* draw_ms, unsigned* vram_ms, unsigned* other_ms) {
     ts_collect();
     *draw_ms = (unsigned)(g_ts_ns[TS_DRAW] / 1000000);
-    *vram_ms = (unsigned)(g_ts_ns[TS_VRAM] / 1000000);
+    u64 v = 0;
+    for (int k = TS_VRAM; k < TS_KINDS; k++) if (k != TS_START) v += g_ts_ns[k];
+    *vram_ms = (unsigned)(v / 1000000);
+    for (int k = 0; k < 7; k++) g_vram_ms[k] = (unsigned)(g_ts_ns[k == 6 ? TS_VRAM : TS_V_STORE + k] / 1000000);
     *other_ms = (unsigned)((g_ts_ns[TS_START] + g_ts_ns[TS_NONE]) / 1000000);
     memset(g_ts_ns, 0, sizeof g_ts_ns);
 }
 
 // Runs one of the vram_ops.inc kernels: q = four uvec4 parameters, n = invocations.
+static int ts_kind_of(int k) {
+    switch (k) {
+    case K_STORE: case K_PICSTORE: return TS_V_STORE;
+    case K_TRANSFER: case K_TRANSFER_IMG: case K_FBPIC: case K_HIRES: return TS_V_XFER;
+    case K_COPY: case K_COPY_IMG: case K_TEXUP: case K_IMGCOPY: return TS_V_COPY;
+    case K_FILL: return TS_V_FILL;
+    case K_TEXDECODE: case K_LOAD: return TS_V_TEX;
+    default: return TS_VRAM;
+    }
+}
+// kernel() with its two storage buffers given (test12's pictures): b0 is Vram (LDW, STW), b1 Out.
+static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst, DkGpuAddr b0, u32 n0, DkGpuAddr b1, u32 n1);
 static void kernel(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst) {
+    kernel_ex(k, q, n, src, dst, g_vram_gpu, VRAM_SIZE, k == K_DUMP ? g_rb_gpu : g_vram_gpu, k == K_DUMP ? RB_SIZE : VRAM_SIZE);
+}
+static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst, DkGpuAddr b0, u32 n0, DkGpuAddr b1, u32 n1) {
     if (!n) return;
     g_vram_ops[k]++;
-    ts_mark(TS_VRAM);
+    ts_mark(TS_V_WAIT);
     gpu_barrier();   // what earlier draws and kernels wrote is visible
+    ts_mark(ts_kind_of(k));
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo) + 0x1000;   // after the draw uniforms
     dkCmdBufPushConstants(g_cmd, ubo, 64, 0, 64, q);
     DkBufExtents ub = {ubo, 64};
     dkCmdBufBindUniformBuffers(g_cmd, DkStage_Compute, 0, &ub, 1);
-    DkBufExtents sb[2] = {{g_vram_gpu, VRAM_SIZE}, {k == K_DUMP ? g_rb_gpu : g_vram_gpu, k == K_DUMP ? RB_SIZE : VRAM_SIZE}};
+    DkBufExtents sb[2] = {{b0, n0}, {b1, n1}};
     dkCmdBufBindStorageBuffers(g_cmd, DkStage_Compute, 0, sb, 2);
     if (src || dst) {   // image descriptor 0 the source (a texture), 1 the destination (an image)
         u32 doff = dyn_alloc(2 * sizeof(DkImageDescriptor) + sizeof(DkSamplerDescriptor), 64);
@@ -374,11 +399,13 @@ static void kernel(int k, const u32 q[16], u32 n, const DkImage* src, const DkIm
     dkCmdBufBindShaders(g_cmd, DkStageFlag_Compute, &sh, 1);
     dkCmdBufDispatchCompute(g_cmd, (n + 63) / 64, 1, 1);
     GPU_WORK();
-    gpu_barrier();
+    gpu_barrier();   // its kind's segment runs to the next mark, so this barrier counts with the kernel
 }
 
 // The CPU wrote guest VRAM [a, a + n): send it to the GPU's copy, in order with queued work.
+static void pic_overwrite(u32 a, u32 n);
 static void vram_upload(u32 a, u32 n) {
+    pic_overwrite(a, n);
     ts_mark(TS_VRAM);
     while (n) {
         u32 chunk = n > (4u << 20) ? (4u << 20) : n;
@@ -391,6 +418,121 @@ static void vram_upload(u32 a, u32 n) {
     }
     gpu_barrier();
 }
+
+// ---- test12: framebuffer pictures --------------------------------------------------------------
+// A display transfer of a whole render target image into a framebuffer (the top and bottom screens'
+// pictures, both eyes) goes into a picture buffer of the transfer's output bytes instead of the
+// GPU's VRAM (vram_ops.inc k_fbpic). The screen is made from the picture (dkr_record_screen); VRAM
+// gets the bytes only when something reads that range (pic_settle: the CPU, a texture, a copy, a
+// render target load) and loses the picture when something writes it (pic_overwrite). The right
+// eye's picture is never shown and normally never read, so it is never stored. Port menu: Screens.
+#define PIC_N 8
+#define PIC_WORDS (400u * 240u)
+typedef struct {
+    u32 addr, fo, oh, bytes, flags;   // the graphics thread's view, including work not yet submitted
+    int pending;
+    u32 pub_addr, pub_fo, pub_oh;     // what the main thread may show: the state as of the last flush()
+} Pic;
+static Pic g_pic[PIC_N];
+static DkMemBlock g_pic_mem;
+static DkGpuAddr g_pic_gpu;
+static u32 g_pic_next, g_pic_keep;
+static volatile int g_pic_on = 1;
+static unsigned g_pic_made, g_pic_stored, g_pic_dropped;
+static volatile unsigned g_pic_shown, g_pic_vram_screens, g_pic_vram_pending;
+// flush(): the pictures' state as submitted becomes what the main thread may show. Before test12's
+// review the main thread read the live state, which could name a picture whose kernel (or a VRAM
+// store) was recorded but not yet submitted: a frame-old or another framebuffer's picture.
+// Only a slot that changed is touched (an unchanged one stays readable throughout).
+static volatile u32 g_pic_busy;   // slots the main thread's present is using, until its submit
+static void pic_publish(void) {
+    for (int k = 0; k < PIC_N; k++) {
+        Pic* p = &g_pic[k];
+        u32 a = p->addr;
+        if (__atomic_load_n(&p->pub_addr, __ATOMIC_ACQUIRE) == a && (!a || (p->pub_fo == p->fo && p->pub_oh == p->oh))) continue;
+        __atomic_store_n(&p->pub_addr, 0, __ATOMIC_RELEASE);
+        if (!a) continue;
+        p->pub_fo = p->fo;
+        p->pub_oh = p->oh;
+        __atomic_store_n(&p->pub_addr, a, __ATOMIC_RELEASE);
+    }
+}
+// main_nx.c, after its present list is submitted: the slots it showed may be reused.
+void dkr_present_submitted(void) { __atomic_store_n(&g_pic_busy, 0, __ATOMIC_RELEASE); }
+static int pic_free(int k) { return !(__atomic_load_n(&g_pic_busy, __ATOMIC_ACQUIRE) & (1u << k)); }
+void dkr_set_pic_path(int on) { g_pic_on = on; }
+static void pic_store(Pic* p) {   // its bytes into VRAM (k_picstore)
+    u32 q[16] = {0, p->addr - VRAM_BASE, 0, (p->oh << 16) | 240u, p->flags};
+    u32 i = (u32)(p - g_pic);
+    kernel_ex(K_PICSTORE, q, 240 * p->oh / 4, 0, 0, g_vram_gpu, VRAM_SIZE, g_pic_gpu + i * PIC_WORDS * 4, PIC_WORDS * 4);
+    // the CPU's copy works in 4 KiB pages, and a picture can share one with a neighbour that a CPU
+    // read copied in the meantime: its pages are stale again (no version bump: the bytes are the
+    // ones the deferral already announced)
+    for (u32 pg = (p->addr - VRAM_BASE) >> 12; pg <= (p->addr - VRAM_BASE + p->bytes - 1) >> 12 && pg < VRAM_PAGES; pg++) g_cpu_stale[pg] = 1;
+    p->pending = 0;
+    g_pic_stored++;
+}
+// Something is about to read [a, a + n) of the GPU's VRAM: pictures still owed there are stored.
+static void pic_settle(u32 a, u32 n) {
+    for (int k = 0; k < PIC_N; k++) {
+        Pic* p = &g_pic[k];
+        if (p->addr && p->pending && p->addr != g_pic_keep && a < p->addr + p->bytes && p->addr < a + n) pic_store(p);
+    }
+}
+// Something is about to write [a, a + n): a picture there no longer matches VRAM and goes (a write
+// over part of it stores it first, so VRAM keeps the rest). g_pic_keep: the transfer about to
+// replace the picture for that very framebuffer keeps its slot.
+static void pic_overwrite(u32 a, u32 n) {
+    for (int k = 0; k < PIC_N; k++) {
+        Pic* p = &g_pic[k];
+        if (!p->addr || !(a < p->addr + p->bytes && p->addr < a + n)) continue;
+        int whole = a <= p->addr && a + n >= p->addr + p->bytes;
+        if (whole && p->addr == g_pic_keep) continue;
+        if (p->pending && !whole) pic_store(p);
+        p->pending = 0;
+        p->addr = 0;
+        g_pic_dropped++;
+    }
+}
+// The transfer d (dk_gx op 3) from the render target is as a picture: 1 if done that way.
+static int pic_defer(const u32* d, const Surf* is) {
+    u32 fo = (d[4] >> 12) & 7, ow = d[3] & 0xFFFF, oh = d[3] >> 16;
+    if (!g_pic_on || !g_pic_mem || (d[4] & 0x22) || ((d[4] >> 24) & 3) || fo > 4 || d[2] != 0x019000F0u || ow != 240 || (oh != 400 && oh != 320)) return 0;
+    Pic* p = 0;
+    for (int k = 0; k < PIC_N && !p; k++) if (g_pic[k].addr == d[1]) p = &g_pic[k];
+    // a free slot the main thread can no longer show (its published state is empty) first
+    for (int k = 0; k < PIC_N && !p; k++) if (!g_pic[k].addr && pic_free(k) && !__atomic_load_n(&g_pic[k].pub_addr, __ATOMIC_ACQUIRE)) p = &g_pic[k];
+    for (int k = 0; k < PIC_N && !p; k++) if (!g_pic[k].addr && pic_free(k)) p = &g_pic[k];
+    for (int t = 0; t < PIC_N && !p; t++) {   // evict, never a slot the present is using
+        int k = (int)(g_pic_next++ % PIC_N);
+        if (pic_free(k)) p = &g_pic[k];
+    }
+    if (!p) return 0;
+    if (p->pending && p->addr != d[1]) pic_store(p);
+    u32 i = (u32)(p - g_pic);
+    u32 q[16] = {d[0] - VRAM_BASE, d[1] - VRAM_BASE, d[2], d[3], d[4]};
+    if (is->scaled) { q[12] = is->sw; q[13] = is->sh; }
+    kernel_ex(K_FBPIC, q, 240 * oh, &is->img, 0, g_vram_gpu, VRAM_SIZE, g_pic_gpu + i * PIC_WORDS * 4, PIC_WORDS * 4);
+    p->fo = fo;
+    p->oh = oh;
+    p->bytes = 240 * oh * k_bpp_fb(fo);
+    p->flags = d[4];
+    p->pending = 1;
+    p->addr = d[1];
+    g_pic_made++;
+    return 1;
+}
+void dkr_pic_stats(unsigned out[6]) {
+    out[0] = g_pic_made; out[1] = g_pic_shown; out[2] = g_pic_stored; out[3] = g_pic_dropped; out[4] = g_pic_vram_screens; out[5] = g_pic_vram_pending;
+    g_pic_made = g_pic_stored = g_pic_dropped = 0;
+    g_pic_shown = g_pic_vram_screens = g_pic_vram_pending = 0;
+}
+
+// test12: what made render targets go to VRAM (the receipt's "stores by cause").
+enum { WHY_OTHER, WHY_TEX, WHY_SRC, WHY_OVERWRITE, WHY_CPU_READ, WHY_CPU_WRITE, WHY_FILL, WHY_RESET, WHY_N };
+static int g_why;
+static unsigned g_store_why[WHY_N];
+void dkr_store_causes(unsigned out[WHY_N]) { memcpy(out, g_store_why, sizeof g_store_why); memset(g_store_why, 0, sizeof g_store_why); }
 
 static void surf_store(Surf* s);
 static void surf_load(Surf* s);
@@ -450,8 +592,10 @@ static void surf_readback(Surf* s) {
 // cleared (this game clears them every frame).
 static u32 g_img_floor;
 static void surf_reset_all(void) {
+    g_why = WHY_RESET;
     for (int k = 0; k < MAX_SURF; k++)
         if (g_surf[k].used && g_surf[k].gpu_dirty) surf_readback(&g_surf[k]);
+    g_why = WHY_OTHER;
     flush(1);
     for (int k = 0; k < MAX_SURF; k++) g_surf[k].used = 0;
     g_img_pos = g_img_floor;
@@ -498,6 +642,8 @@ static int overlaps(Surf* s, u32 a, u32 n) { return s->used && a < s->addr + s->
 
 // A render target in VRAM: image -> the GPU's VRAM, and back.
 static void surf_store(Surf* s) {
+    pic_overwrite(s->addr, s->bytes);
+    g_store_why[g_why]++;
     u32 q[16] = {s->addr - VRAM_BASE, s->w, s->h, s->fmt};
     if (s->scaled) { q[12] = s->sw; q[13] = s->sh; }
     kernel(K_STORE, q, s->w * s->h / 4, &s->img, 0);
@@ -505,6 +651,7 @@ static void surf_store(Surf* s) {
     s->gpu_dirty = 0;
 }
 static void surf_load(Surf* s) {
+    pic_settle(s->addr, s->bytes);
     u32 q[16] = {s->addr - VRAM_BASE, s->w, s->h, s->fmt};
     if (s->scaled) { q[12] = s->sw; q[13] = s->sh; }
     g_bound_color = g_bound_depth = 0;   // the image is written outside the render pass
@@ -513,7 +660,13 @@ static void surf_load(Surf* s) {
 }
 
 // Everything the GPU drew in [a, a + n) reaches the GPU's VRAM (or guest memory, outside VRAM).
+static void store_range_body(u32 a, u32 n);
 static void store_range(u32 a, u32 n) {
+    pic_settle(a, n);
+    store_range_body(a, n);
+    g_why = WHY_OTHER;
+}
+static void store_range_body(u32 a, u32 n) {
     for (int k = 0; k < MAX_SURF; k++)
         if (overlaps(&g_surf[k], a, n) && g_surf[k].gpu_dirty) surf_readback(&g_surf[k]);
 }
@@ -521,6 +674,8 @@ static void store_range(u32 a, u32 n) {
 // About to change [a, a + n) of VRAM on the GPU: render targets there keep what lies outside the
 // write (stored first) and will load the result before they are drawn to again.
 static void vram_will_write(u32 a, u32 n) {
+    pic_overwrite(a, n);
+    if (g_why != WHY_CPU_WRITE) g_why = WHY_OVERWRITE;
     store_range(a, n);
     for (int k = 0; k < MAX_SURF; k++) {
         Surf* s = &g_surf[k];
@@ -532,6 +687,7 @@ static void vram_will_write(u32 a, u32 n) {
 
 // The CPU side is about to read [a, a + n): bring guest memory up to date.
 static void sync_range(u32 a, u32 n) {
+    g_why = WHY_CPU_READ;
     store_range(a, n);
     if (!n || !in_vram(a, n)) return;
     u32 p0 = (a - VRAM_BASE) >> 12, p1 = (a - VRAM_BASE + n - 1) >> 12;
@@ -768,6 +924,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     if (!v || !w || !h || fmt > 13) return 0;
     u32 size = w * h * k_tex_bits[fmt] / 8;
     int vr = in_vram(v, size);
+    g_why = WHY_TEX;
     if (vr) store_range(v, size);
     else sync_range(v, size);
     Tex* hit = 0, *free_t = 0;
@@ -879,6 +1036,7 @@ static void flush(int wait) {
         if (lw > g_qlock_wait_max_ns) g_qlock_wait_max_ns = lw;
     }
     dkQueueSubmitCommands(g_q, dkCmdBufFinishList(g_cmd));
+    pic_publish();   // under the queue lock: the main thread's present goes after this submit
     dkQueueSignalFence(g_q, &g_last_fence, false);
     dkQueueFlush(g_q);
     if (wait) { MSR_PERF_BEGIN(PERF_GPU_WAIT); dkQueueWaitIdle(g_q); MSR_PERF_END(PERF_GPU_WAIT); }
@@ -1286,6 +1444,7 @@ static int dk_draw(int indexed) {
 static void dk_sync(u32 a, u32 n) { if (n) sync_range(a, n); }
 
 static void dk_invalidate(u32 a, u32 n) {
+    g_why = WHY_CPU_WRITE;
     if (n && in_vram(a, n)) {   // the CPU wrote VRAM: the GPU's copy takes it
         vram_will_write(a, n);
         vram_upload(a, n);
@@ -1297,6 +1456,7 @@ static void dk_invalidate(u32 a, u32 n) {
             if (g_surf[k].gpu_dirty) surf_readback(&g_surf[k]);   // keep what the GPU drew outside the write
             g_surf[k].cpu_dirty = 1;
         }
+    g_why = WHY_OTHER;
     for (int k = 0; k < MAX_TEX; k++) {
         Tex* t = &g_tex[k];
         if (t->used && a < t->addr + t->w * t->h * k_tex_bits[t->fmt] / 8 && t->addr < a + n) t->checked_frame = ~0u;
@@ -1470,6 +1630,8 @@ static int dk_gx(int op, const u32* d) {
     if (op == 2) {   // fill: start, end, value, width
         u32 start = d[0], end = d[1], value = d[2], width = d[3];
         if (!in_vram(start, end - start) || (start & 3) || (end & 3)) return 0;
+        pic_overwrite(start, end - start);
+        g_why = WHY_FILL;
         for (int k = 0; k < MAX_SURF; k++) {
             Surf* s = &g_surf[k];
             if (!s->used || !overlaps(s, start, end - start)) continue;
@@ -1500,7 +1662,16 @@ static int dk_gx(int op, const u32* d) {
         u32 iw = d[2] & 0xFFFF, ih = d[2] >> 16;
         Surf* is = (d[4] & 2) ? 0 : img_source(d[0], inb);   // tiled input only
         if (is && is->addr == d[0] && is->w == iw && is->h == ih && is->fmt == fi) {
+            g_pic_keep = d[1];
             vram_will_write(d[1], outb);
+            g_pic_keep = 0;
+            if (pic_defer(d, is)) {   // test12: a picture for the screen, VRAM only if needed
+                vram_touch(d[1], outb);
+                hires_capture(d, outb);
+                MSR_PERF_END(PERF_TRANSFER);
+                return 1;
+            }
+            pic_overwrite(d[1], outb);   // not as a picture: an older one for this framebuffer goes
             u32 q[16] = {d[0] - VRAM_BASE, d[1] - VRAM_BASE, d[2], d[3], d[4]};
             if (is->scaled) { q[12] = is->sw; q[13] = is->sh; }
             kernel(K_TRANSFER_IMG, q, ow * oh / 4, &is->img, 0);
@@ -1509,7 +1680,9 @@ static int dk_gx(int op, const u32* d) {
             MSR_PERF_END(PERF_TRANSFER);
             return 1;
         }
+        g_why = WHY_SRC;
         store_range(d[0], inb);
+        pic_overwrite(d[1], outb);
         vram_will_write(d[1], outb);
         u32 q[16] = {d[0] - VRAM_BASE, d[1] - VRAM_BASE, d[2], d[3], d[4]};
         kernel(K_TRANSFER, q, ow * oh / 4, 0, 0);
@@ -1536,6 +1709,7 @@ static int dk_gx(int op, const u32* d) {
             MSR_PERF_END(PERF_TEXCOPY);
             return 1;
         }
+        g_why = WHY_SRC;
         store_range(d[0], in_span);
         vram_will_write(d[1], out_span);
         u32 q[16] = {d[0] - VRAM_BASE, d[1] - VRAM_BASE, size, 0, iw, ig, ow, og};
@@ -1550,6 +1724,7 @@ static int dk_gx(int op, const u32* d) {
         if (!n || !src || !dst || !in_vram(dst, n)) return 0;   // into guest memory: the CPU path (it syncs)
         if (in_vram(src, n)) {
             if (src < dst + n && dst < src + n) return 0;
+            g_why = WHY_SRC;
             store_range(src, n);
             vram_will_write(dst, n);
             ts_mark(TS_VRAM);
@@ -1559,6 +1734,7 @@ static int dk_gx(int op, const u32* d) {
             vram_touch(dst, n);
             return 1;
         }
+        g_why = WHY_SRC;
         store_range(src, n);   // a render target in guest memory reaches it first
         memmove(g_mem + dst, g_mem + src, n);   // guest memory -> VRAM: the CPU's copy too
         vram_will_write(dst, n);
@@ -1609,13 +1785,31 @@ int dkr_record_screen(DkCmdBuf cmd, int screen, u32 addr, u32 stride, u32 format
     u32 bytes = W * (stride ? stride : 240 * bpp);
     if (!in_vram(addr, bytes)) return 0;
     u32 q[16] = {addr - VRAM_BASE, stride, format, W, out_word, 1};
+    DkBufExtents sb[2] = {{g_vram_gpu, VRAM_SIZE}, {out, (400 + 320) * 240 * 4}};
+    DkShader const* sh = &g_k[K_SCREEN];
+    // test12: straight from the framebuffer's picture when there is one (k_picscreen)
+    int pic = -1;
+    for (int k = 0; k < PIC_N && pic < 0; k++) {
+        Pic* p = &g_pic[k];
+        if (__atomic_load_n(&p->pub_addr, __ATOMIC_ACQUIRE) != addr) continue;
+        __atomic_or_fetch(&g_pic_busy, 1u << k, __ATOMIC_ACQ_REL);   // pic_defer leaves it alone from here
+        u32 fo = p->pub_fo, oh = p->pub_oh;
+        if (__atomic_load_n(&p->pub_addr, __ATOMIC_ACQUIRE) != addr) continue;   // changed meanwhile: look again
+        if (fo == (format & 7) && oh == W && (!stride || stride == 240 * k_bpp_fb(fo))) pic = k;
+        else { g_pic_vram_pending++; break; }   // receipt: should stay 0 (the screen would be stale)
+    }
+    if (pic >= 0) {
+        q[0] = 0; q[1] = 0;
+        sb[0].addr = g_pic_gpu + (u32)pic * PIC_WORDS * 4;
+        sb[0].size = PIC_WORDS * 4;
+        sh = &g_k[K_PICSCREEN];
+        g_pic_shown++;
+    } else g_pic_vram_screens++;
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo) + 0x1100;   // the main thread's own slot
     dkCmdBufPushConstants(cmd, ubo, 64, 0, 64, q);
     DkBufExtents ub = {ubo, 64};
     dkCmdBufBindUniformBuffers(cmd, DkStage_Compute, 0, &ub, 1);
-    DkBufExtents sb[2] = {{g_vram_gpu, VRAM_SIZE}, {out, (400 + 320) * 240 * 4}};
     dkCmdBufBindStorageBuffers(cmd, DkStage_Compute, 0, sb, 2);
-    DkShader const* sh = &g_k[K_SCREEN];
     dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &sh, 1);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader);   // the game's VRAM writes first
     dkCmdBufDispatchCompute(cmd, (W * 240 + 63) / 64, 1, 1);
@@ -2222,10 +2416,12 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     DkMemBlockMaker mm;
     static const u8* const kcode[K_COUNT] = {vram_fill_dksh, vram_copy_dksh, vram_transfer_dksh, vram_store_dksh,
                                              vram_load_dksh, vram_texdecode_dksh, vram_screen_dksh, vram_transfer_img_dksh, vram_copy_img_dksh,
-                                             vram_hires_dksh, vram_texup_dksh, vram_imgcopy_dksh, vram_dump_dksh};
+                                             vram_hires_dksh, vram_texup_dksh, vram_imgcopy_dksh, vram_dump_dksh,
+                                             vram_fbpic_dksh, vram_picstore_dksh, vram_picscreen_dksh};
     static const u32 ksize[K_COUNT] = {vram_fill_dksh_size, vram_copy_dksh_size, vram_transfer_dksh_size, vram_store_dksh_size,
                                        vram_load_dksh_size, vram_texdecode_dksh_size, vram_screen_dksh_size, vram_transfer_img_dksh_size,
-                                       vram_copy_img_dksh_size, vram_hires_dksh_size, vram_texup_dksh_size, vram_imgcopy_dksh_size, vram_dump_dksh_size};
+                                       vram_copy_img_dksh_size, vram_hires_dksh_size, vram_texup_dksh_size, vram_imgcopy_dksh_size, vram_dump_dksh_size,
+                                       vram_fbpic_dksh_size, vram_picstore_dksh_size, vram_picscreen_dksh_size};
     u32 all = pica_vsh_dksh_size + pica_fsh_dksh_size + selftest_vsh_dksh_size;
     for (int k = 0; k < K_COUNT; k++) all += ksize[k];
     u32 code_size = ((all + (3 + K_COUNT) * DK_SHADER_CODE_ALIGNMENT + DK_SHADER_CODE_UNUSABLE_SIZE) + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
@@ -2243,6 +2439,10 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     dkMemBlockMakerDefaults(&mm, dev, VRAM_SIZE);
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     g_vram = dkMemBlockCreate(&mm);
+    dkMemBlockMakerDefaults(&mm, dev, (PIC_N * PIC_WORDS * 4 + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1));
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_pic_mem = dkMemBlockCreate(&mm);
+    g_pic_gpu = dkMemBlockGetGpuAddr(g_pic_mem);
     g_vram_gpu = dkMemBlockGetGpuAddr(g_vram);
     memset(dkMemBlockGetCpuAddr(g_vram), 0, VRAM_SIZE);
     dkMemBlockMakerDefaults(&mm, dev, TS_RING * 16);

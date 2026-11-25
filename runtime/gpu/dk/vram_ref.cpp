@@ -17,6 +17,7 @@ static u32* g_out;
 #define IMG_READ(x, y) g_src[(y) * g_src_w + (x)]
 #define IMG_WRITE(x, y, v) (g_dst[(y) * g_dst_w + (x)] = (v))
 #define OUTW(i, v) (g_out[(i)] = (v))
+#define OUTR(i) g_out[(i)]
 static inline uint min(uint a, uint b) { return a < b ? a : b; }
 #include "vram_ops.inc"
 

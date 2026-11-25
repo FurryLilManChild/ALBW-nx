@@ -9,6 +9,7 @@
 //   IMG_READ(x, y)     a pixel of the bound image as r | g << 8 | b << 16 | a << 24
 //   IMG_WRITE(x, y, v) store one
 //   OUTW(i, v)    store a word of the screen output buffer
+//   OUTR(i)       read one back (k_picstore)
 //   q[4]          the parameters (uvec4 in GLSL, a struct of four uints in C++)
 // Addresses below are byte offsets from the start of VRAM (guest 0x1F000000).
 
@@ -156,17 +157,43 @@ void k_copy(uint gid) {
 
 // ---- DisplayTransfer: q[0] = in, out, input dims, output dims; q[1].x = flags.
 // Four output pixels (consecutive in memory) per invocation.
-void transfer_body(uint gid, uint from_img) {
-    uint inp = q[0].x, outp = q[0].y, flags = q[1].x;
+// One output pixel of a display transfer at output position (x, dy), as the bytes of the output
+// format (low byte first): the shared core of k_transfer, k_transfer_img and k_fbpic.
+uint xfer_e(uint x, uint dy, uint from_img) {
+    uint inp = q[0].x, flags = q[1].x;
     uint iw = q[0].z & 0xFFFFu, ih = q[0].z >> 16u;
-    uint flip = flags & 1u, in_linear = (flags >> 1u) & 1u, same = (flags >> 5u) & 1u;
-    uint out_tiled = in_linear != same ? 1u : 0u;
+    uint flip = flags & 1u, in_linear = (flags >> 1u) & 1u;
     uint fi = (flags >> 8u) & 7u, fo = (flags >> 12u) & 7u, down = (flags >> 24u) & 3u;
+    uint sx = down != 0u ? 2u : 1u, sy = down == 2u ? 2u : 1u;
+    uint lx = sx - 1u, ly = sy - 1u;
+    uint oh = (q[0].w >> 16u) >> ly;
+    uint chh = oh < (ih >> ly) ? oh : (ih >> ly);
+    uint bi = fb_bpp(fi), n = sx * sy, hn = n / 2u;
+    uint y = flip != 0u ? chh - 1u - dy : dy;
+    uint ar = 0u, ag = 0u, ab = 0u, aa = 0u;
+    for (uint j = 0u; j < sy; j++)
+        for (uint i = 0u; i < sx; i++) {
+            uint xx = x * sx + i, yy = y * sy + j;
+            uint c;
+            if (from_img != 0u) c = px_from_bits(px_encode(img_read_s(xx, ih - 1u - yy, iw, ih), fi), fi);   // as k_store, then px_read
+            else c = px_read(inp + (in_linear != 0u ? yy * iw + xx : tiled_index(xx, yy, iw)) * bi, fi);
+            ar += ch(c, 0u); ag += ch(c, 1u); ab += ch(c, 2u); aa += ch(c, 3u);
+        }
+    uint ln = lx + ly;   // n is 1, 2 or 4
+    if (n > 1u) { ar = (ar + hn) >> ln; ag = (ag + hn) >> ln; ab = (ab + hn) >> ln; aa = (aa + hn) >> ln; }
+    return px_encode(pack4(ar, ag, ab, aa), fo);
+}
+void transfer_body(uint gid, uint from_img) {
+    uint outp = q[0].y, flags = q[1].x;
+    uint iw = q[0].z & 0xFFFFu, ih = q[0].z >> 16u;
+    uint in_linear = (flags >> 1u) & 1u, same = (flags >> 5u) & 1u;
+    uint out_tiled = in_linear != same ? 1u : 0u;
+    uint fo = (flags >> 12u) & 7u, down = (flags >> 24u) & 3u;
     uint sx = down != 0u ? 2u : 1u, sy = down == 2u ? 2u : 1u;
     uint lx = sx - 1u, ly = sy - 1u;   // sizes divide by 1 or 2: shifts
     uint ow = (q[0].w & 0xFFFFu) >> lx, oh = (q[0].w >> 16u) >> ly;
     uint cw = ow < (iw >> lx) ? ow : (iw >> lx), chh = oh < (ih >> ly) ? oh : (ih >> ly);
-    uint bi = fb_bpp(fi), bo = fb_bpp(fo), n = sx * sy, hn = n / 2u;
+    uint bo = fb_bpp(fo);
     uint m0 = gid * 4u;
     if (m0 >= ow * oh) return;
     uint word = (outp + m0 * bo) >> 2u, nwords = bo;   // four pixels: 16, 12 or 8 bytes
@@ -180,19 +207,7 @@ void transfer_body(uint gid, uint from_img) {
             dy = tr * 8u + demorton_y(m & 63u);
         } else { dy = udiv(m, ow); x = m - dy * ow; }
         if (x >= cw || dy >= chh) continue;
-        uint y = flip != 0u ? chh - 1u - dy : dy;
-        uint ar = 0u, ag = 0u, ab = 0u, aa = 0u;
-        for (uint j = 0u; j < sy; j++)
-            for (uint i = 0u; i < sx; i++) {
-                uint xx = x * sx + i, yy = y * sy + j;
-                uint c;
-                if (from_img != 0u) c = px_from_bits(px_encode(img_read_s(xx, ih - 1u - yy, iw, ih), fi), fi);   // as k_store, then px_read
-                else c = px_read(inp + (in_linear != 0u ? yy * iw + xx : tiled_index(xx, yy, iw)) * bi, fi);
-                ar += ch(c, 0u); ag += ch(c, 1u); ab += ch(c, 2u); aa += ch(c, 3u);
-            }
-        uint ln = lx + ly;   // n is 1, 2 or 4
-        if (n > 1u) { ar = (ar + hn) >> ln; ag = (ag + hn) >> ln; ab = (ab + hn) >> ln; aa = (aa + hn) >> ln; }
-        uint e = px_encode(pack4(ar, ag, ab, aa), fo);
+        uint e = xfer_e(x, dy, from_img);
         for (uint t = 0u; t < bo; t++) put8(k * bo + t, e >> (8u * t));
     }
     group_store(word, nwords);
@@ -343,17 +358,13 @@ void k_texdecode(uint gid) {
 // (400 or 320); q[1].x = first output word, q[1].y = 1 to store rows bottom to top. One pixel per
 // invocation. The LCD framebuffer is stored column by column, bottom of the column first (main_nx.c
 // convert_screen).
-void k_screen(uint gid) {
-    uint addr = q[0].x, fmt = q[0].z & 7u, W = q[0].w, H = 240u;
-    if (gid >= W * H) return;
-    uint y = udiv(gid, W), x = gid - y * W, bpp = fb_bpp(fmt);
-    uint stride = q[0].y != 0u ? q[0].y : 240u * bpp;
-    uint p = addr + x * stride + (H - 1u - y) * bpp;
+// A framebuffer pixel's bytes (low byte first, as a word) to the Switch screen's RGBA8.
+uint screen_rgb(uint e, uint fmt) {
     uint r, g, b;
-    if (fmt == 0u) { r = ld8(p + 3u); g = ld8(p + 2u); b = ld8(p + 1u); }
-    else if (fmt == 1u) { r = ld8(p + 2u); g = ld8(p + 1u); b = ld8(p); }
+    if (fmt == 0u) { r = ch(e, 3u); g = ch(e, 2u); b = ch(e, 1u); }
+    else if (fmt == 1u) { r = ch(e, 2u); g = ch(e, 1u); b = ch(e, 0u); }
     else {
-        uint hh = ld16(p);
+        uint hh = e & 0xFFFFu;
         // LCD framebuffer formats (GSP): 2 RGB565, 3 RGB5A1. Before switch-test8 these two were
         // swapped (the render target numbering, where 2 is RGB5A1 and 3 RGB565): ALBW shows RGB565,
         // and reading it as RGB5A1 put green's low bit into blue, the blue squiggles over everything.
@@ -361,8 +372,58 @@ void k_screen(uint gid) {
         else if (fmt == 3u) { r = ((hh >> 11u) & 31u) << 3u; g = ((hh >> 6u) & 31u) << 3u; b = ((hh >> 1u) & 31u) << 3u; }
         else { r = (hh >> 12u) << 4u; g = ((hh >> 8u) & 15u) << 4u; b = ((hh >> 4u) & 15u) << 4u; }
     }
+    return pack4(r, g, b, 255u);
+}
+void k_screen(uint gid) {
+    uint addr = q[0].x, fmt = q[0].z & 7u, W = q[0].w, H = 240u;
+    if (gid >= W * H) return;
+    uint y = udiv(gid, W), x = gid - y * W, bpp = fb_bpp(fmt);
+    uint stride = q[0].y != 0u ? q[0].y : 240u * bpp;
+    uint p = addr + x * stride + (H - 1u - y) * bpp;
+    uint e;
+    if (fmt == 0u) e = ld8(p) | (ld8(p + 1u) << 8u) | (ld8(p + 2u) << 16u) | (ld8(p + 3u) << 24u);
+    else if (fmt == 1u) e = ld8(p) | (ld8(p + 1u) << 8u) | (ld8(p + 2u) << 16u);
+    else e = ld16(p);
     uint row = q[1].y != 0u ? H - 1u - y : y;
-    OUTW(q[1].x + row * W + x, pack4(r, g, b, 255u));
+    OUTW(q[1].x + row * W + x, screen_rgb(e, fmt));
+}
+
+// ---- test12: framebuffer pictures. A display transfer of a whole render target image into a
+// framebuffer (tiled in, linear out, not shrunk, 240 pixels per column) writes its output bytes,
+// one pixel per word in output order, into a picture buffer (bound as Out) instead of VRAM. The
+// screen is made from the picture (k_picscreen), and VRAM gets the bytes only if something else
+// needs them (k_picstore): together exactly k_transfer_img, then k_screen.
+// k_fbpic: transfer parameters as k_transfer_img. One pixel per invocation.
+void k_fbpic(uint gid) {
+    uint ow = q[0].w & 0xFFFFu, oh = q[0].w >> 16u;
+    if (gid >= ow * oh) return;
+    uint dy = udiv(gid, ow), x = gid - dy * ow;
+    OUTW(gid, xfer_e(x, dy, 1u));
+}
+// k_picstore: the picture (bound as Out, read with OUTR) into VRAM at the transfer's output:
+// q[0].y = output address, q[0].w = output dims, q[1].x = flags. Four pixels per invocation.
+void k_picstore(uint gid) {
+    uint outp = q[0].y, fo = (q[1].x >> 12u) & 7u, bo = fb_bpp(fo);
+    uint ow = q[0].w & 0xFFFFu, oh = q[0].w >> 16u;
+    uint m0 = gid * 4u;
+    if (m0 >= ow * oh) return;
+    uint word = (outp + m0 * bo) >> 2u, nwords = bo;
+    group_load(word, nwords);
+    for (uint k = 0u; k < 4u; k++) {
+        uint e = OUTR(m0 + k);
+        for (uint t = 0u; t < bo; t++) put8(k * bo + t, e >> (8u * t));
+    }
+    group_store(word, nwords);
+}
+// k_picscreen: k_screen with the framebuffer read from the picture (bound as Vram, read with LDW):
+// q[0].z = format, q[0].w = width (400 or 320); q[1] as k_screen. One pixel per invocation.
+void k_picscreen(uint gid) {
+    uint fmt = q[0].z & 7u, W = q[0].w, H = 240u;
+    if (gid >= W * H) return;
+    uint y = udiv(gid, W), x = gid - y * W;
+    uint e = LDW(x * 240u + (H - 1u - y));
+    uint row = q[1].y != 0u ? H - 1u - y : y;
+    OUTW(q[1].x + row * W + x, screen_rgb(e, fmt));
 }
 
 // ---- A texture the game copied out of a scaled render target, at the scaler's size: q[0] = the

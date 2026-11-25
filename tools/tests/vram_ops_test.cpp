@@ -30,6 +30,7 @@ static std::vector<u32> g_dst(800 * 480);
 static u32 g_dst_w = 0;   // 0: IMG_WRITE goes to g_img (k_load, k_texdecode); else to g_dst (k_hires)
 #define IMG_WRITE(x, y, v) (g_dst_w ? (g_dst[(y) * g_dst_w + (x)] = (v)) : (g_img[(y) * g_img_w + (x)] = (v)))
 #define OUTW(i, v) (g_out[(i)] = (v))
+#define OUTR(i) g_out[(i)]
 typedef uint32_t uint;
 static inline uint min(uint a, uint b) { return a < b ? a : b; }
 #include "vram_ops.inc"
@@ -222,8 +223,10 @@ static void ref_screen(const u8* mem, u32 left, u32 stride_in, u32 format, u32 W
             switch (fmt) {
             case 0: r = p[3]; g = p[2]; b = p[1]; break;
             case 1: r = p[2]; g = p[1]; b = p[0]; break;
-            case 3: r = ((h >> 11) & 31) << 3; g = ((h >> 5) & 63) << 2; b = (h & 31) << 3; break;
-            case 2: r = ((h >> 11) & 31) << 3; g = ((h >> 6) & 31) << 3; b = ((h >> 1) & 31) << 3; break;
+            // LCD framebuffer formats: 2 RGB565, 3 RGB5A1 (as main_nx.c convert_screen since switch-test8;
+            // this reference still had them swapped until test12)
+            case 2: r = ((h >> 11) & 31) << 3; g = ((h >> 5) & 63) << 2; b = (h & 31) << 3; break;
+            case 3: r = ((h >> 11) & 31) << 3; g = ((h >> 6) & 31) << 3; b = ((h >> 1) & 31) << 3; break;
             default: r = (h >> 12) << 4; g = ((h >> 8) & 15) << 4; b = ((h >> 4) & 15) << 4; break;
             }
             out[(flip ? H - 1 - y : y) * W + x] = r | (g << 8) | (b << 16) | 0xFF000000u;
@@ -532,6 +535,40 @@ int main() {
             run(W * 240, k_screen);
             printf("%s screen format %u flip %d\n", memcmp(ref.data(), g_out.data(), W * 240 * 4) ? (g_fail++, "FAIL") : "ok  ", fmt, flip);
         }
+    // test12: framebuffer pictures. k_fbpic then k_picstore must leave VRAM exactly as
+    // k_transfer_img does, and k_picscreen must give exactly what k_screen gives from that VRAM.
+    for (u32 fi = 0; fi < 2; fi++)
+        for (u32 fo = 0; fo < 5; fo++)
+            for (u32 flip = 0; flip < 2; flip++)
+                for (u32 oh : {400u, 320u}) {
+                    const u32 rt = 0x08CA00, out = 0x2EE00;
+                    randomize();
+                    g_img_w = 240;
+                    for (u32 i = 0; i < 240 * 400; i++) g_img[i] = rnd() ^ (rnd() << 16);
+                    auto before = snapshot();
+                    q[0] = {rt, out, (400u << 16) | 240u, (oh << 16) | 240u};
+                    q[1] = {(fi << 8) | (fo << 12) | flip, 0, 0, 0};
+                    q[3] = {0, 0, 0, 0};
+                    run(240 * oh / 4, k_transfer_img);
+                    auto ref = snapshot();
+                    UV4 tq0 = q[0], tq1 = q[1];
+                    q[0] = {out, 240 * k_fb_bpp[fo], fo, oh};
+                    q[1] = {0, 1, 0, 0};
+                    run(oh * 240, k_screen);
+                    std::vector<u32> ref_scr(g_out.begin(), g_out.begin() + oh * 240);
+                    memcpy(M(), before.data(), VRAM_BYTES);
+                    q[0] = tq0; q[1] = tq1;
+                    run(240 * oh, k_fbpic);
+                    std::vector<u32> pic(g_out.begin(), g_out.begin() + 240 * oh);
+                    run(240 * oh / 4, k_picstore);
+                    char name[96]; snprintf(name, sizeof name, "picture then store, %u -> %u flip %u height %u", fi, fo, flip, oh);
+                    check(name, ref);
+                    memcpy(M(), pic.data(), pic.size() * 4);
+                    q[0] = {0, 0, fo, oh};
+                    q[1] = {0, 1, 0, 0};
+                    run(oh * 240, k_picscreen);
+                    printf("%s screen from the picture, %u -> %u flip %u height %u\n", memcmp(ref_scr.data(), g_out.data(), oh * 240 * 4) ? (g_fail++, "FAIL") : "ok  ", fi, fo, flip, oh);
+                }
     printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail != 0;
 }
