@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test10b"
+#define MSR_VERSION "0.0.1 test11"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -822,7 +822,7 @@ int main(int argc, char** argv) {
         snprintf(fs_new, sizeof fs_new, "%s/fs_new.bin", g_run_dir);
         dkr_load_pack(msr_pack_data, msr_pack_data ? (size_t)(msr_pack_end - msr_pack_data) : 0, vs_new, fs_new);
         void dkr_compiler_init(const char* cache_dir);
-        dkr_compiler_init(DIR "/shadercache");
+        dkr_compiler_init(DIR "/shadercache11");   // test11: a fresh folder, so no older (slower) compiles are reused
         void dkr_set_fsrec(const u8* rec, size_t size);
         dkr_set_fsrec(msr_fsrec_data, msr_fsrec_data ? (size_t)(msr_fsrec_end - msr_fsrec_data) : 0);
         void dkr_selftest(const u8* rec, size_t size, const char* png_path);

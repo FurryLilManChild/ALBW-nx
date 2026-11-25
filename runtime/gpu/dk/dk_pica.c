@@ -23,6 +23,7 @@
 #include "msr_log.h"
 #include "pica.h"
 #include "vsgen.h"
+#include "fs_straight.h"
 #include "dk_shaders.h"   // generated at build time from the .glsl files (uam)
 
 #define DYN_SIZE (32u << 20)
@@ -35,6 +36,8 @@
 #define SURF_REGION (64u << 20)
 #define VS_UBO_SIZE 0xA00u
 #define FS_UBO_SIZE 0x600u
+#define FSC_UBO_OFF 0x1200u                  // FragmentConsts (fs_straight.h), after the compute slots
+#define FSC_UBO_SIZE (FSC_N * 16u)
 
 static DkDevice g_dev;
 static DkQueue g_q;
@@ -1153,11 +1156,21 @@ static int dk_draw(int indexed) {
     memcpy(fs.regs, r + 0x80, sizeof fs.regs);
     fs.depth[0] = pica_f24(r[0x4D]); fs.depth[1] = pica_f24(r[0x4E]); fs.depth[2] = (r[0x6D] & 1) ? 0.f : 1.f; fs.depth[3] = 0;
     if (cache && !memcmp(last_fs, &fs, sizeof fs)) g_state_pushes_skipped++;
-    else { dkCmdBufPushConstants(g_cmd, ubo + VS_UBO_SIZE, FS_UBO_SIZE, 0, sizeof fs, &fs); memcpy(last_fs, &fs, sizeof fs); }
+    else {
+        dkCmdBufPushConstants(g_cmd, ubo + VS_UBO_SIZE, FS_UBO_SIZE, 0, sizeof fs, &fs); memcpy(last_fs, &fs, sizeof fs);
+        // The straight-line shaders' values, unpacked here once instead of in every pixel. Every
+        // register they come from is in fs.regs, so they change only when it does. With lighting
+        // off only the slots after the lights are read.
+        static float fsc[FSC_N][4];
+        pica_fs_consts(r, fsc);
+        u32 first = (r[0x8F] & 1) ? 0 : FSC_AMBIENT;
+        dkCmdBufPushConstants(g_cmd, ubo + FSC_UBO_OFF, FSC_UBO_SIZE, first * 16, (FSC_N - first) * 16, fsc[first]);
+    }
     if (!cache) {
-        DkBufExtents ub0 = {ubo, VS_UBO_SIZE}, ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE};
+        DkBufExtents ub0 = {ubo, VS_UBO_SIZE}, ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE}, ub2 = {ubo + FSC_UBO_OFF, FSC_UBO_SIZE};
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub0, 1);
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
+        dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 2, &ub2, 1);
     }
     if (shared && g_tex_written) {   // see g_tex_written
         dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
@@ -1915,6 +1928,7 @@ static int rt_install(u64 key, const u8* dksh, u32 size) {
 }
 
 // pica_fsh.glsl for the current configuration: fsgen.py's specialize(), line for line.
+// Kept for reference and comparison: test11 compiles from fs_straight.c instead.
 static char* fs_source_from(const u32* regs, const u32* vals, unsigned n, u32 wbuf, int ez) {
     size_t src_len = strlen(pica_fsh_glsl);
     char* out = (char*)malloc(src_len + 64 * 64 + 1024);
@@ -1968,10 +1982,11 @@ static char* fs_source_from(const u32* regs, const u32* vals, unsigned n, u32 wb
     return out;
 }
 
+// test11: on-console compiles use the straight-line generator (fs_straight.c), as the pack does.
 static char* fs_source(int ez) {
     u32 regs[64], vals[64], wbuf;
     unsigned n = pica_fs_pairs(regs, vals, &wbuf);
-    return fs_source_from(regs, vals, n, wbuf, ez);
+    return pica_fs_straight(regs, vals, n, wbuf, ez);
 }
 
 // Writes the pending records (taken under the lock, written outside it).
@@ -2371,8 +2386,17 @@ void dkr_selftest(const u8* rec, size_t size, const char* png_path) {
         DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo);
         draw_state_forget();
         dkCmdBufPushConstants(g_cmd, ubo + VS_UBO_SIZE, FS_UBO_SIZE, 0, sizeof fs, &fs);
-        DkBufExtents ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE};
+        {
+            static u32 full[0x300];
+            static float fsc[FSC_N][4];
+            memset(full, 0, sizeof full);
+            memcpy(full + 0x80, fs.regs, sizeof fs.regs);
+            pica_fs_consts(full, fsc);
+            dkCmdBufPushConstants(g_cmd, ubo + FSC_UBO_OFF, FSC_UBO_SIZE, 0, sizeof fsc, fsc);
+        }
+        DkBufExtents ub1 = {ubo + VS_UBO_SIZE, FS_UBO_SIZE}, ub2 = {ubo + FSC_UBO_OFF, FSC_UBO_SIZE};
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
+        dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 2, &ub2, 1);
         u32 doff = dyn_alloc(4 * sizeof(DkImageDescriptor) + 4 * sizeof(DkSamplerDescriptor), 64);
         DkImageDescriptor* idesc = (DkImageDescriptor*)(g_dyn_cpu + doff);
         DkSamplerDescriptor* sdesc = (DkSamplerDescriptor*)(g_dyn_cpu + doff + 4 * sizeof(DkImageDescriptor));
@@ -2413,7 +2437,7 @@ void dkr_selftest(const u8* rec, size_t size, const char* png_path) {
             u32 regs[64], vals[64];
             unsigned np = 0;
             for (u32 k = 0; k < h[3] && np < 64; k++) { u32 rv[2]; memcpy(rv, pairs + 8 * k, 8); regs[np] = rv[0]; vals[np] = rv[1]; np++; }
-            char* src = fs_source_from(regs, vals, np, wbuf, 0);
+            char* src = pica_fs_straight(regs, vals, np, wbuf, 0);
             char path[300];
             snprintf(path, sizeof path, "%s/selftest.dksh", g_cache_dir);
             u64 t0 = armGetSystemTick();
