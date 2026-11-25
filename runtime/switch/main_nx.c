@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test12b"
+#define MSR_VERSION "0.0.1 test12c"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -949,15 +949,15 @@ int main(int argc, char** argv) {
                 msr_receipt("  VRAM on the GPU: %u fills, %u copies (%u from images), %u transfers (%u from images), %u stores, %u loads, %u texture decodes",
                             vo[0], vo[1] + vo[8], vo[8], vo[2] + vo[7], vo[7], vo[3], vo[4], vo[5]);
                 {   // test12: where VRAM time goes, what stores render targets, and the screens' pictures
-                    void dkr_vram_times(unsigned out[7]);
+                    void dkr_vram_times(unsigned out[9]);
                     void dkr_store_causes(unsigned out[8]);
-                    void dkr_pic_stats(unsigned out[6]);
-                    unsigned vt[7], sc[8], ps[6];
+                    void dkr_pic_stats(unsigned out[8]);
+                    unsigned vt[9], sc[8], ps[8];
                     dkr_vram_times(vt);
                     dkr_store_causes(sc);
                     dkr_pic_stats(ps);
-                    msr_receipt("  VRAM time: stores %u ms, transfers %u ms, copies %u ms, fills %u ms, texture decodes and loads %u ms, waits before them %u ms, other %u ms",
-                                vt[0], vt[1], vt[2], vt[3], vt[4], vt[5], vt[6]);
+                    msr_receipt("  VRAM time: stores %u ms, transfers %u ms, screen pictures %u ms, large screen pictures %u ms, copies %u ms, fills %u ms, texture decodes and loads %u ms, waits before them %u ms, other %u ms",
+                                vt[0], vt[1], vt[7], vt[8], vt[2], vt[3], vt[4], vt[5], vt[6]);
                     msr_receipt("  render target stores by cause: %u texture reads, %u copy or transfer sources, %u overwritten nearby, %u CPU reads, %u CPU writes, %u fills, %u resets, %u other",
                                 sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[0]);
                     {
@@ -967,8 +967,8 @@ int main(int argc, char** argv) {
                         msr_receipt("  whole-screen transfers not made into pictures: %u linear input, %u no newer render target image, %u not exactly the target, %u pixel sizes differ, %u not a whole screen, %u no free slot",
                                     pr[0], pr[1], pr[2], pr[3], pr[4], pr[5]);
                     }
-                    msr_receipt("  screen pictures (Screens %s): %u made, %u screens shown straight from one, %u stored to VRAM after all, %u dropped; %u screens from VRAM (%u of them with a picture that did not fit)",
-                                g_set.screens_vram ? "through VRAM" : "direct", ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]);
+                    msr_receipt("  screen pictures (Screens %s): %u made (%u of them copies of the other eye's), %u screens shown straight from one, %u stored to VRAM after all, %u dropped; %u screens from VRAM (%u of them with a picture that did not fit); %u right-eye large pictures not made",
+                                g_set.screens_vram ? "through VRAM" : "direct", ps[0], ps[6], ps[1], ps[2], ps[3], ps[4], ps[5], ps[7]);
                 }
                 {
                     {   // the game's threads waiting for something (idle) and the graphics thread at work

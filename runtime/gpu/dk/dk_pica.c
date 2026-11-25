@@ -95,10 +95,13 @@ typedef struct {
     int cpu_dirty;           // guest memory changed; the image is older
     int clear_pending;
     u32 clear_value;
+    u32 gen;                 // test12c: changes whenever the image is written (surf_written)
     int scaled;              // the resolution scaler's size: the image is sw x sh, not w x h
     u32 sw, sh;
     DkImage img;
 } Surf;
+static u32 g_surf_gen;
+static void surf_written(Surf* s) { s->gen = ++g_surf_gen; }
 
 // The resolution scaler (port menu): the top screen's 3D render targets (240 x 400, in VRAM) and
 // their depth buffers are drawn at g_scale / 2 times their size. Everything that reads them back to
@@ -296,7 +299,7 @@ void dkr_barrier_stats(unsigned* asked, unsigned* done) {
 // is the GPU doing something else (the presenter's lists) or nothing. Read back when the GPU has
 // written the marks, reported every 5 seconds.
 // test12: VRAM work split by kind, and the barriers around each kernel as their own kind.
-enum { TS_NONE, TS_DRAW, TS_VRAM, TS_START, TS_V_STORE, TS_V_XFER, TS_V_COPY, TS_V_FILL, TS_V_TEX, TS_V_WAIT, TS_KINDS };
+enum { TS_NONE, TS_DRAW, TS_VRAM, TS_START, TS_V_STORE, TS_V_XFER, TS_V_COPY, TS_V_FILL, TS_V_TEX, TS_V_WAIT, TS_V_PIC, TS_V_HIRES, TS_KINDS };
 #define TS_RING 4096
 static DkMemBlock g_ts_mem;
 static u8 g_ts_kind[TS_RING];
@@ -330,8 +333,8 @@ static void ts_collect(void) {
 }
 // GPU milliseconds (per 5 seconds, or whatever the caller's period) in draws, VRAM work, and
 // elsewhere (the presenter's lists, idle), then zeroed.
-static unsigned g_vram_ms[7];   // the last dkr_gpu_times split: stores, transfers, copies, fills, textures, waits, other
-void dkr_vram_times(unsigned out[7]) { memcpy(out, g_vram_ms, sizeof g_vram_ms); }
+static unsigned g_vram_ms[9];   // the last dkr_gpu_times split: stores, transfers, copies, fills, textures, waits, other, pictures, large pictures
+void dkr_vram_times(unsigned out[9]) { memcpy(out, g_vram_ms, sizeof g_vram_ms); }
 void dkr_gpu_times(unsigned* draw_ms, unsigned* vram_ms, unsigned* other_ms) {
     ts_collect();
     *draw_ms = (unsigned)(g_ts_ns[TS_DRAW] / 1000000);
@@ -339,6 +342,8 @@ void dkr_gpu_times(unsigned* draw_ms, unsigned* vram_ms, unsigned* other_ms) {
     for (int k = TS_VRAM; k < TS_KINDS; k++) if (k != TS_START) v += g_ts_ns[k];
     *vram_ms = (unsigned)(v / 1000000);
     for (int k = 0; k < 7; k++) g_vram_ms[k] = (unsigned)(g_ts_ns[k == 6 ? TS_VRAM : TS_V_STORE + k] / 1000000);
+    g_vram_ms[7] = (unsigned)(g_ts_ns[TS_V_PIC] / 1000000);
+    g_vram_ms[8] = (unsigned)(g_ts_ns[TS_V_HIRES] / 1000000);
     *other_ms = (unsigned)((g_ts_ns[TS_START] + g_ts_ns[TS_NONE]) / 1000000);
     memset(g_ts_ns, 0, sizeof g_ts_ns);
 }
@@ -347,7 +352,9 @@ void dkr_gpu_times(unsigned* draw_ms, unsigned* vram_ms, unsigned* other_ms) {
 static int ts_kind_of(int k) {
     switch (k) {
     case K_STORE: case K_PICSTORE: return TS_V_STORE;
-    case K_TRANSFER: case K_TRANSFER_IMG: case K_FBPIC: case K_HIRES: return TS_V_XFER;
+    case K_TRANSFER: case K_TRANSFER_IMG: return TS_V_XFER;
+    case K_FBPIC: return TS_V_PIC;
+    case K_HIRES: return TS_V_HIRES;
     case K_COPY: case K_COPY_IMG: case K_TEXUP: case K_IMGCOPY: return TS_V_COPY;
     case K_FILL: return TS_V_FILL;
     case K_TEXDECODE: case K_LOAD: return TS_V_TEX;
@@ -430,6 +437,7 @@ static void vram_upload(u32 a, u32 n) {
 #define PIC_WORDS (400u * 240u)
 typedef struct {
     u32 addr, fo, oh, bytes, flags;   // the graphics thread's view, including work not yet submitted
+    u32 src, src_gen, src_fmt, idims, odims;   // test12c: what it was made from (a same picture is copied)
     int pending;
     u32 pub_addr, pub_fo, pub_oh;     // what the main thread may show: the state as of the last flush()
 } Pic;
@@ -438,7 +446,8 @@ static DkMemBlock g_pic_mem;
 static DkGpuAddr g_pic_gpu;
 static u32 g_pic_next, g_pic_keep;
 static volatile int g_pic_on = 1;
-static unsigned g_pic_made, g_pic_stored, g_pic_dropped;
+static unsigned g_pic_made, g_pic_stored, g_pic_dropped, g_pic_copied;
+static unsigned g_hires_skipped;   // right-eye large pictures not made (hires_capture)
 // test12b: why a transfer did not become a picture: 0 linear input, 1 no render target image newer
 // than VRAM, 2 not exactly the target, 3 pixel sizes differ, 4 not a whole screen (flags, size),
 // 5 no free slot
@@ -519,7 +528,24 @@ static int pic_defer(const u32* d, const Surf* is) {
     u32 q[16] = {d[0] - VRAM_BASE, d[1] - VRAM_BASE, d[2], d[3], d[4]};
     q[8] = is->fmt;   // the render target's own format (vram_ops.inc xfer_e)
     if (is->scaled) { q[12] = is->sw; q[13] = is->sh; }
-    kernel_ex(K_FBPIC, q, 240 * oh, &is->img, 0, g_vram_gpu, VRAM_SIZE, g_pic_gpu + i * PIC_WORDS * 4, PIC_WORDS * 4);
+    // test12c: the game sends each top-screen picture twice, once per eye, from the same unchanged
+    // render target (3D is always off here): the second is a copy of the first, not made again
+    Pic* same = 0;
+    for (int k = 0; k < PIC_N && !same; k++) {
+        Pic* o = &g_pic[k];
+        if (o != p && o->addr && o->src == d[0] && o->src_gen == is->gen && o->src_fmt == is->fmt && o->idims == d[2] && o->odims == d[3] && o->flags == d[4]) same = o;
+    }
+    if (same) {
+        ts_mark(TS_V_WAIT);
+        gpu_barrier();   // the first picture's kernel has finished
+        ts_mark(TS_V_PIC);
+        dkCmdBufCopyBuffer(g_cmd, g_pic_gpu + (u32)(same - g_pic) * PIC_WORDS * 4, g_pic_gpu + i * PIC_WORDS * 4, 240 * oh * 4);
+        GPU_WORK();
+        gpu_barrier();
+        g_pic_copied++;
+    } else
+        kernel_ex(K_FBPIC, q, 240 * oh, &is->img, 0, g_vram_gpu, VRAM_SIZE, g_pic_gpu + i * PIC_WORDS * 4, PIC_WORDS * 4);
+    p->src = d[0]; p->src_gen = is->gen; p->src_fmt = is->fmt; p->idims = d[2]; p->odims = d[3];
     p->fo = fo;
     p->oh = oh;
     p->bytes = 240 * oh * k_bpp_fb(fo);
@@ -529,9 +555,10 @@ static int pic_defer(const u32* d, const Surf* is) {
     g_pic_made++;
     return 1;
 }
-void dkr_pic_stats(unsigned out[6]) {
+void dkr_pic_stats(unsigned out[8]) {
     out[0] = g_pic_made; out[1] = g_pic_shown; out[2] = g_pic_stored; out[3] = g_pic_dropped; out[4] = g_pic_vram_screens; out[5] = g_pic_vram_pending;
-    g_pic_made = g_pic_stored = g_pic_dropped = 0;
+    out[6] = g_pic_copied; out[7] = g_hires_skipped;
+    g_pic_made = g_pic_stored = g_pic_dropped = g_pic_copied = g_hires_skipped = 0;
     g_pic_shown = g_pic_vram_screens = g_pic_vram_pending = 0;
 }
 
@@ -565,6 +592,7 @@ static void surf_upload(Surf* s) {
     GPU_WORK();
     g_tex_written = 1;
     s->cpu_dirty = 0;
+    surf_written(s);
     MSR_PERF_END(PERF_SURF_UPLOAD);
 }
 
@@ -640,6 +668,7 @@ static Surf* surf_get(u32 addr, u32 w, u32 h, u32 fmt, int depth) {
     s->bytes = bytes;
     s->scaled = scaled; s->sw = sw; s->sh = sh;
     s->cpu_dirty = 1;
+    surf_written(s);
     if (depth) { s->clear_pending = 1; s->clear_value = 0x00FFFFFFu; }
     msr_log("gpu: new %s surface %08X %ux%u format %u", depth ? "depth" : "color", addr, w, h, fmt);
     return s;
@@ -664,6 +693,7 @@ static void surf_load(Surf* s) {
     g_bound_color = g_bound_depth = 0;   // the image is written outside the render pass
     kernel(K_LOAD, q, s->sw * s->sh, 0, &s->img);
     s->cpu_dirty = 0;
+    surf_written(s);
 }
 
 // Everything the GPU drew in [a, a + n) reaches the GPU's VRAM (or guest memory, outside VRAM).
@@ -1280,6 +1310,7 @@ static int dk_draw(int indexed) {
             dkCmdBufClearColorFloat(g_cmd, 0, DkColorMask_RGBA, (v >> 24) / 255.f, ((v >> 16) & 0xFF) / 255.f, ((v >> 8) & 0xFF) / 255.f, (v & 0xFF) / 255.f);
             GPU_WORK();
             cs->clear_pending = 0;
+            surf_written(cs);
         }
         if (ds && ds->clear_pending) {
             u32 v = ds->clear_value;
@@ -1445,6 +1476,7 @@ static int dk_draw(int indexed) {
     } else { dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0); GPU_WORK(); }
     g_state_valid = 1;   // what this list has bound is now known (state uploads: on change)
     if (r[0x113] && ((dm >> 8) & 0xF)) cs->gpu_dirty = 1;
+    surf_written(cs);
     if (++g_draws_since_flush >= 256) flush(0);
     return 1;
 }
@@ -1543,7 +1575,13 @@ static void hires_setup(void) {
 }
 static volatile int g_dump_req;
 static void dump_all(Surf* src, int slot);
+// test12c: framebuffers the game has latched as the top screen's right eye and never as its left:
+// the Switch never shows them, so they get no large picture (it would be made and never seen)
+static u32 g_eye_left[4], g_eye_right[4];
+static int eye_has(const u32* set, u32 a) { for (int k = 0; k < 4; k++) if (set[k] == a) return 1; return 0; }
+static void eye_add(u32* set, u32 a) { if (!a || eye_has(set, a)) return; for (int k = 0; k < 4; k++) if (!set[k]) { set[k] = a; return; } }
 static void hires_capture(const u32* d, u32 outb) {
+    int right_only = eye_has(g_eye_right, d[1]) && !eye_has(g_eye_left, d[1]);
     // a whole 240 x 400 picture, not shrunk, tiled in and linear out (flags bits 1 and 5 clear)
     if (g_scale == 2 || ((d[4] >> 24) & 3) || (d[4] & 0x22) || d[2] != 0x019000F0 || d[3] != 0x019000F0) return;
     Surf* src = 0;
@@ -1552,6 +1590,7 @@ static void hires_capture(const u32* d, u32 outb) {
         if (s->used && !s->depth && s->scaled && s->addr == d[0] && s->w == 240 && s->h == 400) { src = s; break; }
     }
     if (!src || src->cpu_dirty || src->clear_pending) return;
+    if (right_only) { g_hires_skipped++; return; }   // test12c: never shown, not made
     hires_setup();
     int slot = -1;
     for (int k = 0; k < HIRES_N; k++) if (g_hires_addr[k] == d[1]) slot = k;
@@ -1781,7 +1820,12 @@ static u64 g_pace_wait_ns, g_pace_wait_max_ns;
 void dkr_set_pacing(int on) { g_pacing = on; }
 void dkr_pace_stats(u64* total_ns, u64* max_ns) { *total_ns = g_pace_wait_ns; *max_ns = g_pace_wait_max_ns; g_pace_wait_ns = g_pace_wait_max_ns = 0; }
 static void dk_latch(int screen) {
-    (void)screen;
+    if (screen == 0) {   // test12c: which framebuffers are left and right eyes (hires_capture)
+        typedef struct { u32 left, right, stride, format; unsigned swaps; } MsrFramebuffer;   // os/hle_hid_gsp.c
+        extern MsrFramebuffer msr_fb[2];
+        eye_add(g_eye_left, msr_fb[0].left);
+        if (msr_fb[0].right != msr_fb[0].left) eye_add(g_eye_right, msr_fb[0].right);
+    }
     flush(0);
     u32 i = g_pace_n % (PACE_DEPTH + 1);
     g_pace_fence[i] = g_last_fence;

@@ -2,6 +2,32 @@
 
 Newest first.
 
+## 2026-11-25: test11 to test12c, shader cost, the emulation table, screen pictures
+
+- test11 (commit cccd458): straight-line fragment shaders (runtime/gpu/fs_straight.c), light and
+  combiner constants unpacked on the CPU per draw (FragmentConsts, binding 2). Lit shaders compile
+  about 39% smaller (median 4096 to 2560 bytes); 392 configurations rendered identical on Mesa
+  llvmpipe. On the Switch only about 8% less GPU time per draw (run020, 460 MHz: about 60 to 55 us).
+  Per draw texture bindings made the default (the shared pool flickers, cause unknown, parked).
+- Owner's question "what is still emulated": answered from the code, then measured. run022
+  (307 MHz, larger 3D resolution), share of all CPU and GPU busy time: game's own code 14.5%,
+  service replies 0.6%, front end recording draws 22.1%, reading command lists 10.1%, GPU draws
+  (3DS pixel pipeline in shaders) 43.1%, screen steps 9.0%. About 85% is emulation or translation
+  layers; this table should have existed before the shader work (rule: say plainly what is still
+  emulation-style).
+- test12: display transfers of whole render targets into framebuffers become screen pictures
+  (vram_ops.inc k_fbpic, k_picscreen, k_picstore; VRAM only when read). Never ran on hardware
+  (run021: 0 made): the render target format (3, RGB565 in PICA numbering) was compared with the
+  transfer format (2, RGB565 in GX numbering). See docs/pitfalls.md.
+- test12b (commit c6045da): match by pixel size, encode with the target's own format; CPU test
+  checks the picture route against the old route for every format, ALBW's flags 0x2200/0x2204,
+  native and 2x. run022: about 600 pictures per 5 s, stores 337 to about 100 ms per 5 s, but total
+  VRAM time unchanged (about 850 ms per 5 s): the game sends the top picture twice (both eyes) and
+  the owner's larger 3D resolution added a large picture per transfer. CPU split added to the
+  receipt.
+- test12c: the second eye's picture is a copy of the first (same source, unchanged image), no
+  large picture for right-eye-only framebuffers, screen timings split by kind.
+
 ## 2026-11-24: switch-test1 result, shaders from the game's files
 
 - switch-test1 (owner's Switch): black screen. Log: the game came up (12 threads, RomFS, gsp)
