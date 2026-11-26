@@ -1,4 +1,4 @@
-// MSR-nx: the port menu (hold minus): screen layout, CPU clock and button mapping, saved to
+// albw-nx: the port menu (hold minus): screen layout, CPU clock and button mapping, saved to
 // sdmc:/switch/albw-nx/settings.ini. While it is open the game is paused.
 #pragma once
 #include <switch.h>
@@ -8,7 +8,7 @@ enum { CLOCK_STOCK, CLOCK_BOOST, CLOCK_COUNT };
 #define GPU_COUNT 4
 // the 3DS buttons a Switch button can be given to (bit order of msr_buttons)
 enum { B3_A, B3_B, B3_SELECT, B3_START, B3_R = 8, B3_L, B3_X, B3_Y };
-#define NBIND 9   // the 3DS buttons, then Next beam
+#define NBIND 8   // the 3DS buttons
 
 typedef struct {
     int layout;
@@ -26,13 +26,14 @@ typedef struct {
     int copies;        // GX copies and transfers: 0 from render target images, 1 through VRAM (dk_pica.c img_source)
     int screens_vram;  // test12 Screens: 0 direct from framebuffer pictures, 1 through VRAM (dk_pica.c pic_defer)
     int xlate;         // Draw state: 0 Translated (kept and used again), 1 Full every draw, 2 Check (dk_pica.c Option A)
-    u64 bind[NBIND];   // Switch button (HidNpadButton_*) for A, B, X, Y, L, R, Start, Select, Next beam
+    int minimap;       // test15: single screen, the bottom screen small in the top right corner during play
+    int pause_mode;    // test15: the bottom screen page pauses the game's TaskMainGame: 0 off, 1 the task alone, 2 with everything under it (as the game's menus do)
+    u64 bind[NBIND];   // Switch button (HidNpadButton_*) for A, B, X, Y, L, R, Start, Select
 } PortSettings;
 
 extern PortSettings g_set;
 extern int g_menu_open;
-extern int g_map_view;      // single-screen mode: the game's pause menu frame is on the bottom screen (main_nx.c), so that is shown
-extern int g_auto_bottom;   // single-screen mode: the bottom screen shown by itself (the file select screen is up)   // single-screen mode (top screen only): the bottom screen shown instead, a minus tap toggles it
+extern int g_map_view;      // single-screen mode: the bottom screen page is up (a minus tap toggles it during play)
 
 void port_menu_init(const char* settings_path);
 // Feeds the Switch buttons (held) each frame. Returns the 3DS button bits for the game (0 while
@@ -40,7 +41,7 @@ void port_menu_init(const char* settings_path);
 u32 port_menu_input(u64 held);
 // The menu panel, PANEL_W x PANEL_H RGBA, when it changed since the last call (else 0).
 #define PANEL_W 800
-#define PANEL_H 720   // 26 rows of 24 pixels since the Draw state row
+#define PANEL_H 720   // 27 rows of 24 pixels since test15
 const u32* port_menu_panel(void);
 // Where the screens go on the 1280x720 output for the current layout (w or h 0: not shown).
 typedef struct { int x, y, w, h; } Rect;
@@ -49,6 +50,5 @@ void port_menu_layout(Rect* top, Rect* bottom);
 #define FPS_W 128
 #define FPS_H 24
 const u32* port_menu_fps(int fps10);
-int port_menu_beam_request(void);       // Next beam was pressed since the last call (main_nx.c taps the touch screen)
 void port_menu_clocks_refresh(void);   // every few seconds: the chosen clocks again if the system changed them
 void port_menu_clocks_restore(void);   // at exit: the system's clocks

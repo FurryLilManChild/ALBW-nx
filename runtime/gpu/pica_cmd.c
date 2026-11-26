@@ -421,9 +421,14 @@ u64 pica_structure_hash(void) {
     static unsigned ver = ~0u;
     if (ver == pica_state_version) return h;
     ver = pica_state_version;
+    // test15: only the structure registers (about 170 of the 768), listed once; run026 measured the
+    // full walk at most of the 360 ms "shaders and render state" step
+    static u16 list[PICA_REGS];
+    static u32 n = ~0u;
+    if (n == ~0u) { n = 0; for (u32 id = 0; id < PICA_REGS; id++) if (g_state_reg[id] == 1) list[n++] = (u16)id; }
     const u32* r = g_pica.reg;
     u64 x = 1469598103934665603ull;
-    for (u32 id = 0; id < PICA_REGS; id++) if (g_state_reg[id] == 1) x = (x ^ r[id]) * 1099511628211ull;
+    for (u32 k = 0; k < n; k++) x = (x ^ r[list[k]]) * 1099511628211ull;
     return h = x ? x : 1;
 }
 static void state_regs_init(void) {

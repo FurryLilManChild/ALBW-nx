@@ -35,6 +35,14 @@ typedef struct Cpu {
 
 extern u8* g_mem;
 
+// Probe builds with -DMSR_FN_COUNT count each game function's calls (runtime/probe/ui_probe.c).
+#ifdef MSR_FN_COUNT
+extern u32 msr_fn_counts[];
+#define MSR_FN_ENTER(a) (msr_fn_counts[((a) - 0x00100000u) >> 2]++)
+#else
+#define MSR_FN_ENTER(a) ((void)0)
+#endif
+
 #define MSR_INLINE static inline __attribute__((always_inline))
 
 MSR_INLINE u32 rd32(u32 a) { u32 v; memcpy(&v, g_mem + a, 4); return v; }
@@ -48,11 +56,27 @@ MSR_INLINE void wr32(u32 a, u32 v) {
     if (__builtin_expect((v & 0xFFFE) == 0x022E && (v >> 28) == 0 && ((v >> 16) & 0xF), 0)) msr_watch_store(a, v);
     memcpy(g_mem + a, &v, 4);
 }
+#elif defined(MSR_WATCHA)
+// probe only: stores to one word (MSR_WATCH_ADDR) are logged with the C call stack (probe/watch.c)
+extern u32 msr_watch_addr;
+void msr_watch_hit(u32 a, u32 v, int size);
+MSR_INLINE void wr32(u32 a, u32 v) {
+    if (__builtin_expect((a & ~3u) == msr_watch_addr, 0)) msr_watch_hit(a, v, 4);
+    memcpy(g_mem + a, &v, 4);
+}
 #else
 MSR_INLINE void wr32(u32 a, u32 v) { memcpy(g_mem + a, &v, 4); }
 #endif
+#ifdef MSR_WATCHA
+MSR_INLINE void wr16(u32 a, u32 v) { if (__builtin_expect((a & ~3u) == msr_watch_addr, 0)) msr_watch_hit(a, v, 2); u16 h = (u16)v; memcpy(g_mem + a, &h, 2); }
+#else
 MSR_INLINE void wr16(u32 a, u32 v) { u16 h = (u16)v; memcpy(g_mem + a, &h, 2); }
+#endif
+#ifdef MSR_WATCHA
+MSR_INLINE void wr8(u32 a, u32 v) { if (__builtin_expect((a & ~3u) == msr_watch_addr, 0)) msr_watch_hit(a, v, 1); g_mem[a] = (u8)v; }
+#else
 MSR_INLINE void wr8(u32 a, u32 v) { g_mem[a] = (u8)v; }
+#endif
 
 // Shifts with ARM semantics for amounts of any size (register-specified shifts use the low byte).
 MSR_INLINE u32 lsl_(u32 x, u32 n) { return n >= 32 ? 0 : x << n; }

@@ -26,9 +26,7 @@ static void fps_apply(void) { msr_frame_limit_ms = g_set.fps60 ? 16 : 33; msr_fp
 PortSettings g_set;
 int g_menu_open;
 int g_map_view;
-int g_auto_bottom;
-static int g_beam_request;
-int port_menu_beam_request(void) { int r = g_beam_request; g_beam_request = 0; return r; }
+#include "albw_ui.h"
 static char g_path[256];
 static int g_row, g_wait_bind = -1, g_dirty = 1;
 static u32 g_panel[PANEL_W * PANEL_H];
@@ -36,12 +34,12 @@ static u32 g_panel[PANEL_W * PANEL_H];
 extern volatile int sched_pause_request;   // os/sched.c holds the game at its next switch while set
 
 static const char* k_layout_names[LAYOUT_COUNT] = {"Top large, bottom small", "Side by side", "Stacked", "Single screen"};
+static const char* k_pause_names[3] = {"Off", "Task only", "Full"};
 static const char* k_clock_names[CLOCK_COUNT] = {"Stock (1020 MHz)", "Boost (1785 MHz)"};
-static const char* k_bind_names[NBIND] = {"3DS A", "3DS B", "3DS X", "3DS Y", "3DS L", "3DS R", "3DS Start", "3DS Select", "Next beam"};
-static const int k_bind_bits[NBIND] = {B3_A, B3_B, B3_X, B3_Y, B3_L, B3_R, B3_START, B3_SELECT, -1};   // -1: not a 3DS button
+static const char* k_bind_names[NBIND] = {"3DS A", "3DS B", "3DS X", "3DS Y", "3DS L", "3DS R", "3DS Start", "3DS Select"};
+static const int k_bind_bits[NBIND] = {B3_A, B3_B, B3_X, B3_Y, B3_L, B3_R, B3_START, B3_SELECT};
 static const u64 k_bind_default[NBIND] = {HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, HidNpadButton_Y,
-                                          HidNpadButton_L, HidNpadButton_R, HidNpadButton_Plus, HidNpadButton_Minus,
-                                          HidNpadButton_ZR};
+                                          HidNpadButton_L, HidNpadButton_R, HidNpadButton_Plus, HidNpadButton_Minus};
 static const struct { u64 b; const char* name; } k_sw[] = {
     {HidNpadButton_A, "A"}, {HidNpadButton_B, "B"}, {HidNpadButton_X, "X"}, {HidNpadButton_Y, "Y"},
     {HidNpadButton_L, "L"}, {HidNpadButton_R, "R"}, {HidNpadButton_ZL, "ZL"}, {HidNpadButton_ZR, "ZR"},
@@ -55,7 +53,7 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_MINIMAP, ROW_PAUSE, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
 
 // ---- clocks -----------------------------------------------------------------------------------------
 // The clocks the system had when the port first changed one, put back when the port exits.
@@ -110,7 +108,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw2=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate=%d\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw2=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate=%d\nminimap=%d\npausemode=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -123,9 +121,10 @@ void port_menu_init(const char* settings_path) {
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
     g_set.desc_per_draw = 1;   // test11: shared bindings flicker (test10b), so Per draw is the default
     g_set.state_every = 1;   // switch-test6 measured no gain from uploading state only on change: off by default
+    g_set.pause_mode = 2;
     memcpy(g_set.bind, k_bind_default, sizeof g_set.bind);
     FILE* f = fopen(g_path, "r");
-    int found = 0;
+    int found = 0, layout15 = 0;
     if (f) {
         char line[128];
         while (fgets(line, sizeof line, f)) {
@@ -146,11 +145,16 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "descperdraw2=%d", &v) == 1) g_set.desc_per_draw = v != 0;
             else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
             else if (sscanf(line, "noskip=%d", &v) == 1) g_set.noskip = v != 0;
+            else if (sscanf(line, "minimap=%d", &v) == 1) g_set.minimap = v != 0;
+            else if (sscanf(line, "pausemode=%d", &v) == 1 && v >= 0 && v < 3) g_set.pause_mode = v;
+            else if (sscanf(line, "layout15=%d", &v) == 1) layout15 = 1;
             else if (sscanf(line, "bind%d=%llu", &k, &b) == 2 && k >= 0 && k < NBIND) g_set.bind[k] = b;
         }
         fclose(f);
         found = 1;
     }
+    if (!layout15) g_set.layout = LAYOUT_TOP_ONLY;   // test15: single screen once by default (the menu changes it back)
+    albw_ui_set_pause_mode(g_set.pause_mode);
     dkr_set_sync_mode(g_set.sync);
     g_set.fps60 = 1;   // ALBW runs at 60 on the 3DS: MSR-nx's 30 setting only slowed the screen loop here (switch-test6)
     dkr_set_pacing(g_set.pacing);
@@ -202,16 +206,18 @@ static void draw(void) {
     fill(0, 0, PANEL_W, PANEL_H, RGBA(16, 20, 32));
     fill(0, 0, PANEL_W, 4, RGBA(230, 120, 30));
     fill(0, PANEL_H - 4, PANEL_W, 4, RGBA(230, 120, 30));
-    text(24, 16, "MSR-nx port menu", RGBA(255, 200, 120));
+    text(24, 16, "albw-nx port menu", RGBA(255, 200, 120));
     int y = 56;
-    for (int r = 0; r < NROWS; r++, y += 24) {   // 26 rows since the Draw state row
+    for (int r = 0; r < NROWS; r++, y += 23) {   // 27 rows since test15
         if (r == ROW_BIND0 || r == ROW_RESET) y += 8;
         int sel = r == g_row;
-        if (sel) fill(12, y - 4, PANEL_W - 24, 24, RGBA(50, 70, 110));
+        if (sel) fill(12, y - 4, PANEL_W - 24, 23, RGBA(50, 70, 110));
         u32 c = sel ? RGBA(255, 255, 255) : RGBA(190, 200, 215);
         char v[64] = "";
         const char* label = "";
         if (r == ROW_LAYOUT) { label = "Screen layout"; snprintf(v, sizeof v, "< %s >", k_layout_names[g_set.layout]); }
+        else if (r == ROW_MINIMAP) { label = "Minimap (single screen)"; snprintf(v, sizeof v, "< %s >", g_set.minimap ? "On" : "Off"); }
+        else if (r == ROW_PAUSE) { label = "Pause with map page"; snprintf(v, sizeof v, "< %s >", k_pause_names[g_set.pause_mode]); }
         else if (r == ROW_CLOCK) { label = "CPU clock"; snprintf(v, sizeof v, "< %s >", k_clock_names[g_set.clock]); }
         else if (r == ROW_GPU) { label = "GPU clock"; snprintf(v, sizeof v, "< %s >", k_gpu_names[g_set.gpu]); }
         else if (r == ROW_SYNC) { static const char* sn[3] = {"Safe", "Fewer waits", "Lean"}; label = "GPU sync"; snprintf(v, sizeof v, "< %s >", sn[g_set.sync]); }
@@ -278,6 +284,13 @@ u32 port_menu_input(u64 held) {
         int dx = !!(down & (HidNpadButton_Right | HidNpadButton_StickLRight)) - !!(down & (HidNpadButton_Left | HidNpadButton_StickLLeft));
         if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) { g_row = (g_row + 1) % NROWS; g_dirty = 1; }
         if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) { g_row = (g_row + NROWS - 1) % NROWS; g_dirty = 1; }
+        if ((dx || (down & HidNpadButton_A)) && g_row == ROW_MINIMAP) { g_set.minimap = !g_set.minimap; g_dirty = 1; }
+        if (dx && g_row == ROW_PAUSE) {
+            g_set.pause_mode = (g_set.pause_mode + 3 + dx) % 3;
+            albw_ui_set_pause_mode(g_set.pause_mode);
+            msr_receipt("menu: pause with map page %s", k_pause_names[g_set.pause_mode]);
+            g_dirty = 1;
+        }
         if (dx && g_row == ROW_LAYOUT) { g_set.layout = (g_set.layout + LAYOUT_COUNT + dx) % LAYOUT_COUNT; g_dirty = 1; }
         if (dx && g_row == ROW_GPU) { g_set.gpu = (g_set.gpu + GPU_COUNT + dx) % GPU_COUNT; gpu_apply(); g_dirty = 1; }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_COPIES) {
@@ -347,12 +360,9 @@ u32 port_menu_input(u64 held) {
     }
 
     // hold minus half a second: the menu; a shorter tap reaches the game as Select (when Select is
-    // on minus). ZL + ZR + minus is the frame capture, not the menu. Single-screen mode: a tap of
-    // minus or plus pauses the game (its Start) and shows the bottom screen (the map); another tap
-    // of either goes back the same way.
+    // on minus). ZL + ZR + minus is the frame capture, not the menu. Single-screen mode, during
+    // play: a tap of minus opens or closes the bottom screen page (the map and menus) instead.
     int single = g_set.layout == LAYOUT_TOP_ONLY;
-    static unsigned long long start_until;
-    if (single && (down & HidNpadButton_Plus)) start_until = now + 100000000ull;
     int minus = (held & HidNpadButton_Minus) != 0;
     int capture_combo = (held & HidNpadButton_ZL) && (held & HidNpadButton_ZR);
     if (minus) {
@@ -364,23 +374,22 @@ u32 port_menu_input(u64 held) {
         }
     } else {
         if (minus_since && !minus_used && now - minus_since < 500000000ull) {
-            // single-screen mode: the tap is the game's Start (its pause menu, which brings the bottom
-            // screen up by itself, main_nx.c); otherwise Select
-            if (single) start_until = now + 100000000ull;
-            else select_until = now + 100000000ull;
+            if (single && albw_ui_gameplay()) {
+                g_map_view = !g_map_view;
+                albw_ui_set_page(g_map_view);
+                msr_receipt("ui: bottom screen page %s", g_map_view ? "opened" : "closed");
+            } else select_until = now + 100000000ull;
         }
         minus_since = 0;
         minus_used = 0;
     }
+    if (g_map_view && (!single || !albw_ui_gameplay())) { g_map_view = 0; albw_ui_set_page(0); }   // layout changed, or play ended
     u32 b = 0;
     for (int k = 0; k < NBIND; k++) {
         u64 sb = g_set.bind[k];
-        if (k_bind_bits[k] < 0) { if (down & sb) g_beam_request = 1; continue; }   // Next beam
-        if (single && (sb == HidNpadButton_Minus || sb == HidNpadButton_Plus)) continue;   // the map buttons there
         if (sb == HidNpadButton_Minus) { if (now < select_until) b |= 1u << k_bind_bits[k]; }
         else if (held & sb) b |= 1u << k_bind_bits[k];
     }
-    if (now < start_until) b |= 1u << B3_START;
     if (held & HidNpadButton_Right) b |= 1 << 4;
     if (held & HidNpadButton_Left) b |= 1 << 5;
     if (held & HidNpadButton_Up) b |= 1 << 6;
@@ -395,8 +404,12 @@ void port_menu_layout(Rect* t, Rect* b) {
     case LAYOUT_BIG_SMALL: *t = (Rect){0, 72, 960, 576}; *b = (Rect){960, 240, 320, 240}; break;   // 2.4x and 1x
     case LAYOUT_SIDE: *t = (Rect){0, 147, 711, 427}; *b = (Rect){711, 147, 569, 427}; break;       // both 1.78x
     case LAYOUT_STACKED: *t = (Rect){340, 0, 600, 360}; *b = (Rect){400, 360, 480, 360}; break;    // both 1.5x
-    case LAYOUT_TOP_ONLY:   // 3x, the top screen or (map view) the bottom one
-        if (g_map_view || g_auto_bottom) { *t = (Rect){0, 0, 0, 0}; *b = (Rect){160, 0, 960, 720}; }
+    case LAYOUT_TOP_ONLY:
+        // title and file select (before the game's TaskMainGame exists): both screens side by side;
+        // play: the top screen at 3x, or (the page) the bottom screen at 3x with the top one held
+        // at the left (the game draws some page text there: item and gear descriptions)
+        if (!albw_ui_gameplay()) { *t = (Rect){0, 147, 711, 427}; *b = (Rect){711, 147, 569, 427}; }
+        else if (g_map_view) { *t = (Rect){0, 264, 320, 192}; *b = (Rect){320, 0, 960, 720}; }
         else { *t = (Rect){40, 0, 1200, 720}; *b = (Rect){0, 0, 0, 0}; }
         break;
     }

@@ -42,3 +42,40 @@ void msr_watch_report(const char* path) {
     fclose(f);
 }
 #endif
+
+#ifdef MSR_WATCHA
+// One watched word (MSR_WATCH_ADDR, hex): each store that changes it is logged with its stack.
+#include <execinfo.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+typedef uint32_t u32w;
+u32w msr_watch_addr = 1;   // never a real (aligned) address until set
+extern unsigned char* g_mem;
+void msr_log(const char* fmt, ...);
+__attribute__((constructor)) static void watch_init(void) {
+    const char* e = getenv("MSR_WATCH_ADDR");
+    if (e) msr_watch_addr = (u32w)strtoul(e, 0, 16) & ~3u;
+}
+void msr_watch_hit(u32w a, u32w v, int size) {
+    static int logged;
+    u32w old = 0;
+    memcpy(&old, g_mem + (a & ~3u), 4);
+    u32w nw = old;
+    memcpy((unsigned char*)&nw + (a & 3), &v, size);
+    if (nw == old || logged >= 60) return;
+    logged++;
+    void* pc[16];
+    int n = backtrace(pc, 16);
+    char** sym = backtrace_symbols(pc, n);
+    char line[1200]; int o = 0;
+    for (int k = 1; k < n && o < 1100; k++) {
+        const char* s = sym ? sym[k] : "?";
+        const char* f = strstr(s, "(F_");
+        o += snprintf(line + o, sizeof line - o, " %.*s", f ? 10 : 12, f ? f + 1 : s);
+    }
+    free(sym);
+    msr_log("watch: %08X %08X -> %08X by%s", a & ~3u, old, nw, line);
+}
+#endif

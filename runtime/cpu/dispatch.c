@@ -89,3 +89,7 @@ void msr_nan_seen(const char* fn, int reg, int dbl) {
     if (n < 256) seen[n++] = fn;
     msr_log("nan: %s wrote NaN to %c%d", fn, dbl ? 'd' : 's', reg);
 }
+
+// Game functions the runtime watches (tools/gen/generate.py FN_HOOKS) call this before and after
+// their body. Nothing watches them by default.
+__attribute__((weak)) void msr_fn_hook(Cpu* c, u32 addr, int after) { (void)c; (void)addr; (void)after; }

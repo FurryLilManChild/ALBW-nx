@@ -10,7 +10,7 @@ FLAGS="-O1 -w -fno-strict-aliasing -ffp-contract=off -DMSR_TRACE $PROBE_FLAGS -I
 RT="runtime/cpu/dispatch.c runtime/os/log.c runtime/os/mem.c runtime/os/svc.c runtime/os/kernel.c runtime/os/boot.c
 runtime/os/hle_apt.c runtime/os/hle_hid_gsp.c runtime/os/hle_fs_cfg.c runtime/os/sched.c runtime/os/hle_dsp.c
 runtime/os/dsp_audio.c runtime/gpu/pica_cmd.c runtime/gpu/pica_shader.c runtime/gpu/sw_raster.c runtime/gpu/sw_light.c
-runtime/gpu/frame_plan.c runtime/gpu/eye_reuse.c runtime/gpu/capture.c runtime/probe/main_probe.c runtime/probe/watch.c"
+runtime/gpu/frame_plan.c runtime/gpu/eye_reuse.c runtime/gpu/capture.c runtime/probe/main_probe.c runtime/probe/watch.c runtime/probe/ui_probe.c"
 total=$(ls "$GEN"/unit_*.c | wc -l)
 # generated units: only rebuild when the source or a CPU header is newer than the object
 for f in "$GEN"/unit_*.c "$GEN"/table.c; do

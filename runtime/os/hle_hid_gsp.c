@@ -72,10 +72,16 @@ static void probe_script(void) {
     double now = sched_now_ns() / 1e9;
     u32 b = 0;
     s16 cx = 0, cy = 0;
+    int touch = 0, touch_x = 0, touch_y = 0;
     char buf[2048];
     snprintf(buf, sizeof buf, "%s", e);
     for (char* tok = strtok(buf, ","); tok; tok = strtok(0, ",")) {
         char name[16]; double t0, t1;
+        int tx, ty;   // touch: T254x228@t0-t1 (bottom screen pixels)
+        if (sscanf(tok, "T%dx%d@%lf-%lf", &tx, &ty, &t0, &t1) == 4) {
+            if (now >= t0 && now < t1) { touch = 1; touch_x = tx; touch_y = ty; }
+            continue;
+        }
         if (sscanf(tok, "%15[A-Z]@%lf-%lf", name, &t0, &t1) != 3) continue;
         for (int k = 0; k < 12; k++)
             if (!strcmp(name, names[k]) && now >= t0 && now < t1) b |= 1u << k;
@@ -88,11 +94,20 @@ static void probe_script(void) {
     }
     msr_circle_x = cx;
     msr_circle_y = cy;
-    if (b != (msr_buttons & 0xFFF)) msr_log("input: buttons %03X at %.2f s", b, now);
+    static int was_touch;
+    if (touch != was_touch) msr_log("input: touch %s %d,%d at %.2f s", touch ? "down" : "up", touch_x, touch_y, now);
+    was_touch = touch;
+    msr_touch_down = touch;
+    if (touch) { msr_touch_x = (u16)touch_x; msr_touch_y = (u16)touch_y; }
+    static u32 was_b;
+    if (b != was_b) msr_log("input: buttons %03X at %.2f s", b, now);
+    was_b = b;
     msr_buttons = b;
+    { void msr_probe_tick(double now) __attribute__((weak)); if (msr_probe_tick) msr_probe_tick(now); }
 }
 
 static void hid_frame(void) {
+    { void albw_ui_tick(void) __attribute__((weak)); if (albw_ui_tick) albw_ui_tick(); }   // switch/albw_ui.c
     probe_script();
     hid_update();
 }

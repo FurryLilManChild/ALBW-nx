@@ -165,9 +165,23 @@ class FnHooks:
 PATCHES = {}
 PATCH_EXPECT = {}
 
+# Game functions the runtime watches: each becomes a wrapper that calls msr_fn_hook(c, addr, 0)
+# before the game's own body and msr_fn_hook(c, addr, 1) after it (the game's registers as they are
+# at entry and at return). The body itself is unchanged.
+#   001673D0: the game's layout setup (r0 its layout holder, r1 the layout's name as a SafeString):
+#             the port knows each 2D screen by the name the game gives it (switch/albw_ui.c)
+#   0048D088: the game's task setup (r0 the task; its update node at +0x6C): the port finds the
+#             game's TaskMainGame by name and pauses it while the bottom screen page is up
+FN_HOOKS = {0x001673D0, 0x0048D088}
+import os as _os
+if _os.environ.get('MSR_EXTRA_HOOKS'):   # probe runs: more functions to watch (hex, comma separated)
+    FN_HOOKS |= {int(x, 16) for x in _os.environ['MSR_EXTRA_HOOKS'].split(',')}
+
 
 def gen_function(prog, fn, stats, problems):
     out = ['void %s(Cpu* __restrict c) {' % fname(fn.addr)]
+    if os.environ.get('MSR_FN_COUNT_GEN'):   # probe runs that count calls (runtime/probe/ui_probe.c)
+        out.append('  MSR_FN_ENTER(0x%08Xu);' % fn.addr)
     out += ['  ' + l for l in regs.declare_in()]
     hooks = FnHooks(prog, fn, stats)
     addrs = sorted(fn.insns)
@@ -211,6 +225,17 @@ def gen_function(prog, fn, stats, problems):
                 out += ['  ' + l for l in e.out]
                 stats['fall_off'] += 1
     out.append('}')
+    if fn.addr in FN_HOOKS:
+        name = fname(fn.addr)
+        out[0] = out[0].replace(name + '(', name + '_body(', 1)
+        out[0] = 'static ' + out[0]
+        out += ['void msr_fn_hook(Cpu* c, u32 addr, int after);',
+                'void %s(Cpu* __restrict c) {' % name,
+                '  msr_fn_hook(c, 0x%08Xu, 0);' % fn.addr,
+                '  %s_body(c);' % name,
+                '  msr_fn_hook(c, 0x%08Xu, 1);' % fn.addr,
+                '}']
+        stats['hooked'] += 1
     # Labels nobody jumps to are fine; silence the warning in the build flags.
     return out
 

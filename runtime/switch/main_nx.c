@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test14"
+#define MSR_VERSION "0.0.1 test15"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -27,7 +27,6 @@
 typedef DIR DirHandle;   // DIR is the folder below from here on
 #define DIR "sdmc:/switch/albw-nx"
 // MSR-nx's single-screen logic read Samus Returns' own screens by pixel; off for A Link Between Worlds.
-#define SAMUS_RETURNS_SCREENS 0
 
 void msr_run(Cpu* c, u32 entry, u32 stop);
 const char* msr_trace_ring[64];
@@ -90,6 +89,10 @@ static DkMemBlock g_fb_mem, g_cmd_mem, g_tex_mem, g_up_mem, g_panel_mem, g_fps_m
 static DkImage g_fb[2], g_scr[2], g_panel_img, g_fps_img;
 // single-screen HUD: its shaders, a uniform block, and the bottom screen's descriptors
 static DkMemBlock g_hud_code, g_hud_data;
+static DkMemBlock g_yellow_mem;
+static DkImage g_yellow;   // test15: the highlight frame's colour (8x8, blitted as thin strips)
+#include "albw_ui.h"
+static struct { int on; UiTarget t; } g_hl;   // test15: the highlighted button of the bottom screen page
 static DkShader g_hud_vsh, g_hud_fsh;
 static DkCmdBuf g_cmd;
 static u32* g_upload;   // CPU-visible staging: top 400x240 then bottom 320x240, RGBA8
@@ -179,6 +182,23 @@ static void display_init(void) {
         dkImageInitialize(&g_fps_img, &pl, g_fps_mem, img_off);
     }
 
+    {   // test15: the highlight's colour, an 8x8 image (CPU-filled, copied in once)
+        DkImageLayout yl;
+        dkImageLayoutMakerDefaults(&lm, g_dev);
+        lm.flags = DkImageFlags_Usage2DEngine;
+        lm.format = DkImageFormat_RGBA8_Unorm;
+        lm.dimensions[0] = 8;
+        lm.dimensions[1] = 8;
+        dkImageLayoutInitialize(&yl, &lm);
+        u32 ysz = (u32)dkImageLayoutGetSize(&yl), yal = dkImageLayoutGetAlignment(&yl);
+        u32 yoff = (256 + yal - 1) & ~(yal - 1);
+        dkMemBlockMakerDefaults(&mm, g_dev, (yoff + ysz + 0xFFFF) & ~0xFFFFu);
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+        g_yellow_mem = dkMemBlockCreate(&mm);
+        dkImageInitialize(&g_yellow, &yl, g_yellow_mem, yoff);
+        u32* px = (u32*)((u8*)dkMemBlockGetCpuAddr(g_yellow_mem) + yoff);   // one colour: the tiling does not matter
+        for (u32 k = 0; k < ysz / 4; k++) px[k] = 0xFF20E0FFu;   // RGBA8: yellow
+    }
     {   // the single-screen HUD's shaders and data
         u32 vsz = (sizeof hud_vsh_dksh + DK_SHADER_CODE_ALIGNMENT - 1) & ~(DK_SHADER_CODE_ALIGNMENT - 1);
         dkMemBlockMakerDefaults(&mm, g_dev, (vsz + sizeof hud_fsh_dksh + DK_SHADER_CODE_UNUSABLE_SIZE + 0xFFFF) & ~0xFFFFu);
@@ -220,72 +240,6 @@ static void display_init(void) {
     // shaders need none, but a configuration missing from the shader pack falls back to it
     qm.perWarpScratchMemorySize = 0xE000;   // the interpreter vertex shader spills 57344 bytes per warp (check the .dksh when it changes)
     g_queue = dkQueueCreate(&qm);
-}
-
-// The game's bottom-screen HUD is up (not a menu, map screen or cutscene): the light blue frame line
-// under the missile count at y 40, dark just above it. Read from the last bottom-screen picture.
-static int hud_on_bottom(void) {
-    if (!SAMUS_RETURNS_SCREENS) return 0;   // Samus Returns pixel checks; ALBW gets code-based checks
-    const u32* b = g_upload + 400 * 240;
-    int ok = 0;
-    for (int x = 90; x <= 140; x += 25) {
-        u32 line = b[(239 - 40) * 320 + x], above = b[(239 - 37) * 320 + x];
-        int r = line & 0xFF, g = (line >> 8) & 0xFF, bl = (line >> 16) & 0xFF;
-        int ab = (above >> 16) & 0xFF;
-        if (bl > 150 && g > 100 && r < 120 && ab < 80) ok++;
-    }
-    return ok == 3;
-}
-
-// The file select screen ("Samus Files") is on the bottom screen: the light blue lines of its title
-// frame (y 10 at x 60 and 260, y 24 from x 110 to 210), dark just above the top one. Checked against
-// run013's picture of it and the other bottom-screen pictures (gameplay, title).
-static int file_select_on_bottom(void) {
-    if (!SAMUS_RETURNS_SCREENS) return 0;   // Samus Returns pixel checks; ALBW gets code-based checks
-    const u32* b = g_upload + 400 * 240;
-    static const int pts[5][2] = {{110, 24}, {160, 24}, {210, 24}, {60, 10}, {260, 10}};
-    for (int k = 0; k < 5; k++) {
-        u32 c = b[(239 - pts[k][1]) * 320 + pts[k][0]];
-        int r = c & 0xFF, g = (c >> 8) & 0xFF, bl = (c >> 16) & 0xFF;
-        if (!(bl > 150 && g > 100 && r < 130)) return 0;
-    }
-    return ((b[(239 - 9) * 320 + 60] >> 16) & 0xFF) < 80;
-}
-
-// The game's pause menu frame is on the bottom screen: the light blue line under its header (y 24,
-// x 76 to 94 and 223 to 227), dark just above. The map and the Samus screens of the pause menu both
-// have it, and so does the Samus screen the game brings up to explain a new ability; nothing else
-// in runs 10 to 18's bottom-screen pictures does (gameplay HUD, title, file select, logo).
-static int pause_frame_on_bottom(void) {
-    if (!SAMUS_RETURNS_SCREENS) return 0;   // Samus Returns pixel checks; ALBW gets code-based checks
-    const u32* b = g_upload + 400 * 240;
-    static const int xs[5] = {76, 80, 94, 223, 227};
-    for (int k = 0; k < 5; k++) {
-        u32 c = b[(239 - 24) * 320 + xs[k]];
-        int r = c & 0xFF, g = (c >> 8) & 0xFF, bl = (c >> 16) & 0xFF;
-        if (!(bl > 150 && g > 100 && r < 120)) return 0;
-    }
-    return ((b[(239 - 23) * 320 + 67] >> 16) & 0xFF) < 80;
-}
-
-// The beam column on the right of the bottom screen: three slots (power beam, then the beams the
-// game adds). The selected one is lit (bright pixels, every second one counted); the others are dim. -1: none lit.
-static const int k_beam_y[3] = {8, 84, 160};   // slot tops, 70 rows each, x 250 to 319
-static int selected_beam_slot(void) {
-    if (!SAMUS_RETURNS_SCREENS) return -1;   // Samus Returns pixel checks; ALBW gets code-based checks
-    const u32* b = g_upload + 400 * 240;
-    int best = -1, best_n = 150;   // lit: 218 to 381 in runs 10 to 18, menus 47 to 123
-    for (int k = 0; k < 3; k++) {
-        int n = 0;
-        for (int y = k_beam_y[k]; y < k_beam_y[k] + 68; y += 2)
-            for (int x = 252; x < 318; x += 2) {
-                u32 c = b[(239 - y) * 320 + x];
-                int r = c & 0xFF, g = (c >> 8) & 0xFF, bl = (c >> 16) & 0xFF;
-                if (r > 180 || g > 180 || bl > 180) n++;
-            }
-        if (n > best_n) { best_n = n; best = k; }
-    }
-    return best;
 }
 
 // An LCD framebuffer is 240 pixels per column, columns left to right, each column bottom to top.
@@ -339,7 +293,7 @@ static void present(void) {
     static unsigned seen[2] = {~0u, ~0u};
     static int last_layout = -1, menu_was_open;
     int fresh = !(msr_fb[0].swaps == seen[0] && msr_fb[1].swaps == seen[1]);
-    int redraw = g_menu_open || menu_was_open || last_layout != g_set.layout;
+    int redraw = g_menu_open || menu_was_open || last_layout != g_set.layout || g_map_view;   // test15: the page's highlight moves without a new picture
     if (!fresh && !redraw) return;
     menu_was_open = g_menu_open;
     last_layout = g_set.layout;
@@ -377,23 +331,6 @@ static void present(void) {
         DkImageRect r = {0, 0, 0, W, 240, 1};
         dkCmdBufCopyBufferToImage(g_cmd, &src, &sv[k], &r, 0);
     }
-    // single-screen mode: the file select screen comes up by itself (after A on the title screen)
-    // and goes away when the game loads; a few pictures in a row decide, so transitions do not flicker
-    if (fresh) {
-        static int on_count, off_count;
-        if (g_set.layout == LAYOUT_TOP_ONLY && file_select_on_bottom()) { off_count = 0; if (++on_count >= 3 && !g_auto_bottom) { g_auto_bottom = 1; msr_receipt("single screen: file select up, showing the bottom screen"); } }
-        else { on_count = 0; if (++off_count >= 10 && g_auto_bottom) { g_auto_bottom = 0; msr_receipt("single screen: file select gone, back to the top screen"); } }
-        // the pause menu (Start, minus or plus) and the screens explaining a new ability: shown while
-        // the game has them up, so closing them any way (B too) goes back to the top screen
-        static int p_on, p_off;
-        if (g_set.layout == LAYOUT_TOP_ONLY && pause_frame_on_bottom()) {
-            p_off = 0;
-            if (++p_on >= 2 && !g_map_view) { g_map_view = 1; msr_receipt("single screen: pause menu up, showing the bottom screen"); if (g_debug && g_shots_left > 0) { g_shots_left--; g_shot_request = 1; } }
-        } else {
-            p_on = 0;
-            if (++p_off >= 3 && g_map_view) { g_map_view = 0; msr_receipt("single screen: pause menu gone, back to the top screen"); }
-        }
-    }
     // the screens where the port menu's layout puts them
     Rect tr, br;
     port_menu_layout(&tr, &br);
@@ -416,56 +353,29 @@ static void present(void) {
         dkCmdBufBlitImage(g_cmd, &hv, &hs, &fbv, &td, DkBlitFlag_FilterLinear, 0);
     } else if (tr.w) dkCmdBufBlitImage(g_cmd, &sv[0], &ts, &fbv, &td, DkBlitFlag_FilterLinear, 0);
     if (br.w) dkCmdBufBlitImage(g_cmd, &sv[1], &bs, &fbv, &bd, DkBlitFlag_FilterLinear, 0);
-    if (g_set.layout == LAYOUT_TOP_ONLY && !g_map_view && !g_auto_bottom && hud_on_bottom()) {
-        // single-screen mode: the bottom screen's readouts, cut out of it and drawn at 2x on the top
-        // one (energy, missiles, Aeion gauge and the ability cross; the selected ability; the
-        // Metroid DNA and Metroids left). Bottom-screen coordinates, rows counted from the top.
-        static struct { int sx, sy, w, h, dx, dy; } k_hud[3] = {
-            {0, 0, 160, 60, 48, 8},              // top left
-            {250, 8, 70, 70, 1240 - 8 - 140, 8},    // top right: the selected beam (its slot, below)
-            {60, 212, 185, 28, 48, 720 - 8 - 56},   // bottom left
-        };
-        // Drawn (not blitted) so the dark backgrounds can be see-through: hud_fsh.glsl.
-        DkGpuAddr hd = dkMemBlockGetGpuAddr(g_hud_data);
-        DkViewport vp = {0, 0, FB_W, FB_H, 0.0f, 1.0f};
-        dkCmdBufSetViewports(g_cmd, 0, &vp, 1);
-        DkRasterizerState rs;
-        dkRasterizerStateDefaults(&rs);
-        rs.cullMode = DkFace_None;
-        dkCmdBufBindRasterizerState(g_cmd, &rs);
-        DkColorState cs;
-        dkColorStateDefaults(&cs);
-        dkColorStateSetBlendEnable(&cs, 0, true);
-        dkCmdBufBindColorState(g_cmd, &cs);
-        DkBlendState bls;
-        dkBlendStateDefaults(&bls);
-        dkBlendStateSetFactors(&bls, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha, DkBlendFactor_Zero, DkBlendFactor_One);
-        dkCmdBufBindBlendStates(g_cmd, 0, &bls, 1);
-        DkColorWriteState cw;
-        dkColorWriteStateDefaults(&cw);
-        dkCmdBufBindColorWriteState(g_cmd, &cw);
-        DkDepthStencilState dss;
-        dkDepthStencilStateDefaults(&dss);
-        dss.depthTestEnable = false;
-        dss.depthWriteEnable = false;
-        dkCmdBufBindDepthStencilState(g_cmd, &dss);
-        dkCmdBufBindImageDescriptorSet(g_cmd, hd + 0x100, 1);
-        dkCmdBufBindSamplerDescriptorSet(g_cmd, hd + 0x200, 1);
-        DkResHandle th = dkMakeTextureHandle(0, 0);
-        dkCmdBufBindTextures(g_cmd, DkStage_Fragment, 0, &th, 1);
-        DkShader const* hs[2] = {&g_hud_vsh, &g_hud_fsh};
-        dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, hs, 2);
-        dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);   // the blits and uploads into the images are done
-        { int sl = selected_beam_slot(); k_hud[1].sy = k_beam_y[sl < 0 ? 0 : sl]; }
-        for (int k = 0; k < 3; k++) {
-            float rect[8] = {(float)k_hud[k].dx, (float)(FB_H - k_hud[k].dy - 2 * k_hud[k].h), (float)(2 * k_hud[k].w), (float)(2 * k_hud[k].h),
-                             (float)k_hud[k].sx, (float)(240 - k_hud[k].sy - k_hud[k].h), (float)k_hud[k].w, (float)k_hud[k].h};
-            dkCmdBufPushConstants(g_cmd, hd, 32, 0, 32, rect);
-            DkBufExtents ub = {hd, 32};
-            dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub, 1);
-            dkCmdBufDraw(g_cmd, DkPrimitive_TriangleStrip, 4, 1, 0, 0);
+    // test15 minimap: during play, the bottom screen small in the top right corner (port menu)
+    if (g_set.layout == LAYOUT_TOP_ONLY && g_set.minimap && !g_map_view && albw_ui_gameplay()) {
+        DkImageRect md = {FB_W - 40 - 8 - 288, FB_H - 8 - 216, 0, 288, 216, 1};   // 0.9x, inside the top screen's right edge
+        dkCmdBufBlitImage(g_cmd, &sv[1], &bs, &fbv, &md, DkBlitFlag_FilterLinear, 0);
+    }
+    // test15 highlight: the selected button of the bottom screen page, a yellow frame
+    if (br.w && g_hl.on) {
+        int sx = br.x + g_hl.t.x * br.w / 320, sy = br.y + g_hl.t.y * br.h / 240;
+        int sw = g_hl.t.w * br.w / 320, sh = g_hl.t.h * br.h / 240, th = 4;
+        DkImageView yv;
+        dkImageViewDefaults(&yv, &g_yellow);
+        DkImageRect ys = {0, 0, 0, 8, 8, 1};
+        int edges[4][4] = {{sx - th, sy - th, sw + 2 * th, th}, {sx - th, sy + sh, sw + 2 * th, th}, {sx - th, sy, th, sh}, {sx + sw, sy, th, sh}};
+        for (int k = 0; k < 4; k++) {
+            int x = edges[k][0], y = edges[k][1], w = edges[k][2], h = edges[k][3];
+            if (x < 0) { w += x; x = 0; }
+            if (y < 0) { h += y; y = 0; }
+            if (x + w > FB_W) w = FB_W - x;
+            if (y + h > FB_H) h = FB_H - y;
+            if (w <= 0 || h <= 0) continue;
+            DkImageRect yd = {(u32)x, (u32)(FB_H - y - h), 0, (u32)w, (u32)h, 1};
+            dkCmdBufBlitImage(g_cmd, &yv, &ys, &fbv, &yd, 0, 0);
         }
-        dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, 0);   // before the blits that follow
     }
     if (g_set.show_fps) {   // pictures the game showed on the top screen in the last half second or so
         static unsigned long long t0;
@@ -661,6 +571,91 @@ static void clocks(u32* cpu, u32* gpu, u32* mem) {
 }
 static unsigned long long g_start_ns;
 
+// test15: the 3DS software keyboard (the game's Rename and new file names, os/hle_apt.c) as the
+// Switch's own keyboard. Returns the text's length in UTF-16 units, or -1 when cancelled.
+int msr_keyboard(const u16* hint, const u16* initial, int max_len, u16* out, int cap) {
+    SwkbdConfig kbd;
+    if (R_FAILED(swkbdCreate(&kbd, 0))) return -1;
+    swkbdConfigMakePresetDefault(&kbd);
+    char h8[200] = {0}, i8[600] = {0}, o8[600] = {0};
+    int hn = 0, in = 0;
+    while (hn < 64 && hint[hn]) hn++;
+    while (in < 255 && initial[in]) in++;
+    utf16_to_utf8((u8*)h8, hint, sizeof h8 - 1);
+    utf16_to_utf8((u8*)i8, initial, sizeof i8 - 1);
+    if (h8[0]) swkbdConfigSetGuideText(&kbd, h8);
+    if (i8[0]) swkbdConfigSetInitialText(&kbd, i8);
+    swkbdConfigSetStringLenMax(&kbd, max_len > 0 && max_len < 255 ? max_len : 16);
+    Result rc = swkbdShow(&kbd, o8, sizeof o8);
+    swkbdClose(&kbd);
+    if (R_FAILED(rc)) return -1;
+    ssize_t n = utf8_to_utf16(out, (const u8*)o8, cap);
+    return n < 0 ? -1 : (int)(n > cap ? cap : n);
+}
+
+// test15: the bottom screen page (single screen, during play). The stick or D-pad moves a highlight
+// between the buttons the game shows there (switch/albw_ui.c reads them from the game's layouts), A
+// taps the highlighted one as a finger would, B goes to the game as its B. Touch works as always.
+// While the page is up the stick, D-pad and A do not reach the game.
+static int g_tap_frames;
+// Returns the 3DS button bits the page keeps from the game (applied before they reach it).
+static u32 page_input(u64 held) {
+    static u64 prev;
+    static int was_open;
+    u64 down = held & ~prev;
+    prev = held;
+    if (!g_map_view || g_menu_open || g_set.layout != LAYOUT_TOP_ONLY) { g_hl.on = 0; g_tap_frames = 0; was_open = 0; return 0; }
+    UiTarget t[64];
+    int n = albw_ui_targets(t, 64);
+    // keep the highlight on the same button when the set changes (nearest centre), else the first
+    if (n == 0) g_hl.on = 0;
+    else {
+        int best = 0, bd = 1 << 30;
+        int cx = g_hl.on ? g_hl.t.x + g_hl.t.w / 2 : 160, cy = g_hl.on ? g_hl.t.y + g_hl.t.h / 2 : 0;
+        for (int k = 0; k < n; k++) {
+            int dx = t[k].x + t[k].w / 2 - cx, dy = t[k].y + t[k].h / 2 - cy, d = dx * dx + dy * dy;
+            if (d < bd) { bd = d; best = k; }
+        }
+        g_hl.t = t[best];
+        g_hl.on = 1;
+    }
+    // stick or D-pad: the nearest button that way (along counts once, across three times)
+    HidAnalogStickState s = padGetStickPos(&g_pad, 0);
+    static int stick_dir;
+    int sd = s.x > 20000 ? 1 : s.x < -20000 ? 2 : s.y > 20000 ? 3 : s.y < -20000 ? 4 : 0;
+    if (!was_open) { stick_dir = sd; was_open = 1; }   // a stick already held as the page opens does not move it
+    int dir = (down & HidNpadButton_Right) ? 1 : (down & HidNpadButton_Left) ? 2 : (down & HidNpadButton_Up) ? 3 : (down & HidNpadButton_Down) ? 4 : 0;
+    if (!dir && sd && sd != stick_dir) dir = sd;
+    stick_dir = sd;
+    if (dir && g_hl.on) {
+        int cx = g_hl.t.x + g_hl.t.w / 2, cy = g_hl.t.y + g_hl.t.h / 2, best = -1, bs = 1 << 30;
+        for (int k = 0; k < n; k++) {
+            int dx = t[k].x + t[k].w / 2 - cx, dy = t[k].y + t[k].h / 2 - cy;
+            int along = dir == 1 ? dx : dir == 2 ? -dx : dir == 3 ? -dy : dy;   // screen y grows downward
+            int across = dir <= 2 ? (dy < 0 ? -dy : dy) : (dx < 0 ? -dx : dx);
+            if (along <= 4) continue;
+            int sc = along + 3 * across;
+            if (sc < bs) { bs = sc; best = k; }
+        }
+        if (best >= 0) g_hl.t = t[best];
+    }
+    if ((down & HidNpadButton_A) && g_hl.on) {
+        g_tap_frames = 6;
+        static int logged;
+        if (logged < 100) { logged++; msr_receipt("ui: tapped %s %s at %d,%d", g_hl.t.layout, g_hl.t.pane, g_hl.t.x + g_hl.t.w / 2, g_hl.t.y + g_hl.t.h / 2); }
+    }
+    // the stick, D-pad and A stay with the page (B and the rest go to the game)
+    return 0xF0u | (g_hl.on ? 1u : 0u);
+}
+// The A tap: a finger on the highlighted button's centre for a few frames (after the real touch).
+static void page_touch(void) {
+    if (g_tap_frames <= 0) return;
+    g_tap_frames--;
+    msr_touch_x = (u16)(g_hl.t.x + g_hl.t.w / 2);
+    msr_touch_y = (u16)(g_hl.t.y + g_hl.t.h / 2);
+    msr_touch_down = g_tap_frames > 0;
+}
+
 static void input_poll(void) {
     padUpdate(&g_pad);
     u64 k = padGetButtons(&g_pad);
@@ -692,11 +687,14 @@ static void input_poll(void) {
         msr_receipt("input: buttons %03X at %.1f s (game has shown %u top-screen pictures)", b,
                     (msr_now_ns() - g_start_ns) / 1e9, msr_fb[0].swaps);
     }
+    u32 keep = page_input(padGetButtons(&g_pad));   // test15: the page's own buttons, kept from the game
+    b &= ~keep;
     last_b = b;
     msr_buttons = b;
     HidAnalogStickState s = padGetStickPos(&g_pad, 0);
-    msr_circle_x = g_menu_open ? 0 : (s16)(s.x * 156 / 32767);
-    msr_circle_y = g_menu_open ? 0 : (s16)(s.y * 156 / 32767);
+    int stick_off = g_menu_open || keep;
+    msr_circle_x = stick_off ? 0 : (s16)(s.x * 156 / 32767);
+    msr_circle_y = stick_off ? 0 : (s16)(s.y * 156 / 32767);
     // touch screen (handheld): wherever the layout puts the bottom screen
     HidTouchScreenState ts = {0};
     msr_touch_down = 0;
@@ -724,24 +722,7 @@ static void input_poll(void) {
         }
         was = both;
     }
-    // Next beam (port menu, ZR): a tap on the next slot of the beam column, as a finger would. An
-    // empty slot does nothing, so if the lit slot has not changed a moment later the one after it is
-    // tried (each slot once).
-    static int bt_frames, bt_from, bt_target, bt_tries;
-    if (port_menu_beam_request() && !g_menu_open && !bt_frames) {
-        bt_from = selected_beam_slot();
-        if (bt_from >= 0) { bt_target = (bt_from + 1) % 3; bt_tries = 0; bt_frames = 1; }
-    }
-    if (bt_frames) {
-        if (bt_frames <= 4) { msr_touch_down = 1; msr_touch_x = 285; msr_touch_y = (u16)(k_beam_y[bt_target] + 35); }
-        if (++bt_frames > 16) {   // about a quarter second: did the lit slot move?
-            int now_sel = selected_beam_slot();
-            if (now_sel != bt_from || ++bt_tries >= 2) {
-                msr_receipt("input: next beam, slot %d to %d", bt_from, now_sel);
-                bt_frames = 0;
-            } else { bt_target = (bt_target + 1) % 3; bt_frames = 1; }
-        }
-    }
+    page_touch();
 }
 
 // ---- main -------------------------------------------------------------------------------------------

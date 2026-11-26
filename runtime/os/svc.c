@@ -208,7 +208,13 @@ void msr_svc(Cpu* c, u32 imm) {
         r[0] = 0;
         return;
     }
-    case 0x1E: r[0] = 0; r[1] = new_handle("memblock"); return;
+    case 0x1E: {   // CreateMemoryBlock(other perm, addr, size, my perm): kept for the keyboard's text (hle_apt.c)
+        u32 h = new_handle("memblock");
+        KObject* o = k_get(h);
+        if (o) { o->addr = r[1]; o->size = r[2]; }
+        r[0] = 0; r[1] = h;
+        return;
+    }
     case 0x1F:  // MapMemoryBlock(handle, addr, perm, other perm)
         msr_receipt("memory: MapMemoryBlock %X (%s) at %08X", r[0], handle_name(r[0]), r[1]);
         if (r[1]) {
