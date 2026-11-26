@@ -172,7 +172,7 @@ PATCH_EXPECT = {}
 #             the port knows each 2D screen by the name the game gives it (switch/albw_ui.c)
 #   0048D088: the game's task setup (r0 the task; its update node at +0x6C): the port finds the
 #             game's TaskMainGame by name and pauses it while the bottom screen page is up
-FN_HOOKS = {0x001673D0, 0x0048D088}
+FN_HOOKS = {0x001673D0, 0x0048D088, 0x0040430C, 0x004EF7EC}   # layout setup, task setup, layout CalculateMtx, area change
 import os as _os
 if _os.environ.get('MSR_EXTRA_HOOKS'):   # probe runs: more functions to watch (hex, comma separated)
     FN_HOOKS |= {int(x, 16) for x in _os.environ['MSR_EXTRA_HOOKS'].split(',')}
@@ -180,8 +180,9 @@ if _os.environ.get('MSR_EXTRA_HOOKS'):   # probe runs: more functions to watch (
 
 def gen_function(prog, fn, stats, problems):
     out = ['void %s(Cpu* __restrict c) {' % fname(fn.addr)]
-    if os.environ.get('MSR_FN_COUNT_GEN'):   # probe runs that count calls (runtime/probe/ui_probe.c)
-        out.append('  MSR_FN_ENTER(0x%08Xu);' % fn.addr)
+    # every function marks its entry: a no-op unless the build defines MSR_FN_COUNT (probe runs,
+    # runtime/probe/ui_probe.c) or MSR_FN_PROF (test17: area change call counts, switch/albw_ui.c)
+    out.append('  MSR_FN_ENTER(0x%08Xu);' % fn.addr)
     out += ['  ' + l for l in regs.declare_in()]
     hooks = FnHooks(prog, fn, stats)
     addrs = sorted(fn.insns)

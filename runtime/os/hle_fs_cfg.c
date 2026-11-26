@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -56,6 +57,7 @@ typedef struct {
     FILE* fp;
     u64 base, size;
     int writable;
+    int romfs;  // test17: the game's RomFS (its reads may be kept in memory)
     int refs;   // file sessions on it (OpenLinkFile adds one)
 } HostFile;
 
@@ -98,6 +100,7 @@ static int add_file(FILE* fp, u64 base, int writable) {
             g_files[k].base = base;
             g_files[k].size = size_of(fp) - base;
             g_files[k].writable = writable;
+            g_files[k].romfs = 0;
             g_files[k].refs = 1;
             return k;
         }
@@ -256,7 +259,9 @@ static int open_romfs(void) {
         msr_receipt("fs: cannot open %s", path);
         return -1;
     }
-    return add_file(fp, 0x1000, 0);
+    int k = add_file(fp, 0x1000, 0);
+    if (k > 0) g_files[k].romfs = 1;
+    return k;
 }
 
 // Opens a file of an archive. Returns a file session handle or 0 with *err set.
@@ -283,6 +288,43 @@ static u32 open_file(u32 archive_id, u32 path_type, u32 path_ptr, u32 path_size,
     return 0;
 }
 
+// test17: small reads from read-only files (the game's RomFS) are kept in memory after the first
+// time, keyed by the place in the RomFS image and the length. Area changes read the same ~30 small files
+// every time (run028: 4 to 12 ms of each slow edge-crossing frame was these reads). Up to 12 MB.
+#define RC_SLOTS 2048
+#define RC_MAX_READ 0x10000u
+#define RC_BUDGET (12u << 20)
+typedef struct { FILE* fp; u64 at; u32 len, age; u8* data; } RcEnt;
+static RcEnt g_rc[RC_SLOTS];
+static u32 g_rc_bytes, g_rc_clock;
+static unsigned long long g_rc_hits, g_rc_misses;
+static RcEnt* rc_find(FILE* fp, u64 at, u32 len) {
+    u32 h = (u32)((at * 0x9E3779B97F4A7C15ull) >> 40) ^ len;
+    for (int k = 0; k < 8; k++) {
+        RcEnt* e = &g_rc[(h + k) & (RC_SLOTS - 1)];
+        if (e->data && e->fp == fp && e->at == at && e->len == len) return e;
+    }
+    return 0;
+}
+static void rc_put(FILE* fp, u64 at, u32 len, const u8* src) {
+    while (g_rc_bytes + len > RC_BUDGET) {   // over budget: drop the oldest entries
+        RcEnt* old = 0;
+        for (int k = 0; k < RC_SLOTS; k++) if (g_rc[k].data && (!old || g_rc[k].age < old->age)) old = &g_rc[k];
+        if (!old) break;
+        g_rc_bytes -= old->len; free(old->data); old->data = 0;
+    }
+    u32 h = (u32)((at * 0x9E3779B97F4A7C15ull) >> 40) ^ len;
+    RcEnt* e = 0;
+    for (int k = 0; k < 8 && !e; k++) if (!g_rc[(h + k) & (RC_SLOTS - 1)].data) e = &g_rc[(h + k) & (RC_SLOTS - 1)];
+    if (!e) { e = &g_rc[h & (RC_SLOTS - 1)]; g_rc_bytes -= e->len; free(e->data); e->data = 0; }
+    u8* d = malloc(len);
+    if (!d) return;
+    memcpy(d, src, len);
+    e->fp = fp; e->at = at; e->len = len; e->age = ++g_rc_clock; e->data = d;
+    g_rc_bytes += len;
+}
+void msr_fs_cache_stats(unsigned long long* hits, unsigned long long* misses, unsigned* bytes) { *hits = g_rc_hits; *misses = g_rc_misses; *bytes = g_rc_bytes; }
+
 static int fs_file(Ipc* q, KObject* o) {
     HostFile* f = &g_files[o->addr];
     switch (q->cmd) {
@@ -293,8 +335,14 @@ static int fs_file(Ipc* q, KObject* o) {
         if (f->fp && off < f->size) {
             u64 left = f->size - off;
             u32 want = left < size ? (u32)left : size;
-            seek64(f->fp, f->base + off);
-            got = (u32)fread(g_mem + dst, 1, want, f->fp);
+            int cacheable = f->romfs && want <= RC_MAX_READ;   // one RomFS image: the place alone names the bytes
+            RcEnt* e = cacheable ? rc_find(0, f->base + off, want) : 0;
+            if (e) { memcpy(g_mem + dst, e->data, want); got = want; e->age = ++g_rc_clock; g_rc_hits++; }
+            else {
+                seek64(f->fp, f->base + off);
+                got = (u32)fread(g_mem + dst, 1, want, f->fp);
+                if (cacheable) { g_rc_misses++; if (got == want) rc_put(0, f->base + off, want, g_mem + dst); }
+            }
             { extern void (*pica_invalidate_hook)(u32, u32); if (pica_invalidate_hook) pica_invalidate_hook(dst, got); }
         }
         { extern volatile u32 msr_work_done; msr_work_done++; }

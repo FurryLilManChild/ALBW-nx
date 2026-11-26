@@ -2,7 +2,7 @@
 # Compiles the generated game units for the Switch (aarch64) inside the devkitA64 container.
 export PATH=/opt/devkitpro/devkitA64/bin:$PATH
 cd /w
-FLAGS="-O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -ffunction-sections -fdata-sections -w -fno-strict-aliasing -ffp-contract=off -D__SWITCH__ -I/r/cpu -I/r/os -Igen"
+FLAGS="-O2 -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -ffunction-sections -fdata-sections -w -fno-strict-aliasing -ffp-contract=off -D__SWITCH__ -DMSR_FN_PROF -I/r/cpu -I/r/os -Igen"
 n=0; total=$(ls gen/unit_*.c gen/table.c | wc -l)
 for f in gen/unit_*.c gen/table.c; do
   b=$(basename $f .c)

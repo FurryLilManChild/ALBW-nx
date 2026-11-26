@@ -39,6 +39,12 @@ extern u8* g_mem;
 #ifdef MSR_FN_COUNT
 extern u32 msr_fn_counts[];
 #define MSR_FN_ENTER(a) (msr_fn_counts[((a) - 0x00100000u) >> 2]++)
+#elif defined(MSR_FN_PROF)
+// test17: the Switch build counts calls only while msr_prof_on is set (an area change, see
+// switch/albw_ui.c); otherwise each game function pays one load and an untaken branch
+extern volatile int msr_prof_on;
+void msr_prof_hit(u32 a);
+#define MSR_FN_ENTER(a) do { if (__builtin_expect(msr_prof_on, 0)) msr_prof_hit(a); } while (0)
 #else
 #define MSR_FN_ENTER(a) ((void)0)
 #endif

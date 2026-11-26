@@ -224,7 +224,9 @@ static void hitch_ledger(unsigned long long now, unsigned long long gap) {
         msr_receipt("hitch: frame %u took %.1f ms (game time %.2f s): %s", frame, gap / 1e6, sched_now_ns() / 1e9, a);
         msr_receipt("  the frame before: %s", b);
         int msr_hitch_shot(const char* tag) __attribute__((weak));
-        if (msr_hitch_shot && shots < 6) {
+        int albw_ui_gameplay(void) __attribute__((weak));
+        // test17: pictures only once play has started (run028 spent all six on loading screens)
+        if (msr_hitch_shot && shots < 6 && albw_ui_gameplay && albw_ui_gameplay()) {
             char tag[32];
             snprintf(tag, sizeof tag, "hitch%u", shots + 1);
             if (msr_hitch_shot(tag)) {
@@ -573,6 +575,7 @@ static void gsp_latch_framebuffers(void) {
             unsigned long long now = mono_ns();
             if (sched_resumed) { sched_resumed = 0; last = 0; }   // after the port menu
             hitch_ledger(now, last ? now - last : 0);
+            { void albw_prof_frame_end(unsigned long long) __attribute__((weak)); if (albw_prof_frame_end) albw_prof_frame_end(last ? now - last : 0); }   // test17
             if (last) {
                 unsigned long long gap = now - last;
                 msr_frame_gaps[0]++;

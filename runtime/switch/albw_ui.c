@@ -19,8 +19,9 @@
 #include <switch.h>
 #include "albw_ui.h"
 #include "msr_log.h"
+#include "sched.h"
 
-typedef struct { u32 holder, layout; char name[40]; } Lay;
+typedef struct { u32 holder, layout, calc; char name[40]; } Lay;   // calc: the ui frame of its last CalculateMtx
 static Lay g_lay[256];
 static int g_nlay;
 static struct { u32 holder, sp; char name[40]; } g_lay_pend[8];
@@ -39,6 +40,32 @@ static u32 g_last_set;
 static u32 g_main_task;
 static unsigned g_title_gen, g_task_gen[512];   // the title count when each task was set up
 static u8 g_task_named[512];   // test16: its name went to the receipt
+static u32 g_ui_frame;   // 3DS frames counted by albw_ui_tick
+
+// ---- test17: the area change profile ---------------------------------------------------------
+// The game's area change (004EF7EC, entered on every overworld edge crossing) and the rest of
+// that frame: how long, on which thread, and which game functions were called how often (the
+// generated code marks each function's entry, MSR_FN_PROF in cpu/msr_cpu.h).
+volatile int msr_prof_on;
+#define PROF_SLOTS 16384
+static struct { u32 a, n; } g_prof[PROF_SLOTS];
+static u32 g_prof_used, g_prof_lost;
+void msr_prof_hit(u32 a) {
+    u32 h = ((a >> 2) * 2654435761u) >> 18;
+    for (int k = 0; k < 16; k++) {
+        u32 i = (h + k) & (PROF_SLOTS - 1);
+        if (g_prof[i].a == a) { g_prof[i].n++; return; }
+        if (!g_prof[i].a) { g_prof[i].a = a; g_prof[i].n = 1; g_prof_used++; return; }
+    }
+    g_prof_lost++;
+}
+static u64 g_ac_t0, g_ac_ns, g_ac_sp, g_ac_win0;
+static u32 g_ac_windows, g_ac_frames;
+static int g_ac_unmatched;
+static u32 g_ac_thread, g_ac_count, g_ac_layouts;
+static unsigned long long g_ac_led0[LED_COUNT];
+static char g_ac_lay_names[160];
+static u64 now_ns(void) { return armTicksToNs(armGetSystemTick()); }
 
 int msr_mem_page_ok(u32 addr);   // os/mem.c: the page is mapped (game pointers are checked before every read)
 static int ok(u32 a, u32 n) {
@@ -56,6 +83,38 @@ static int str_at(u32 p, char* out, int cap) {
 }
 
 void msr_fn_hook(Cpu* c, u32 addr, int after) {
+    if (addr == 0x0040430Cu) {   // nw::lyt Layout::CalculateMtx (r0 = the layout): it is in use this frame
+        if (after) return;
+        u32 lay = c->r[0];
+        for (int k = 0; k < g_nlay; k++) if (g_lay[k].layout == lay) { g_lay[k].calc = g_ui_frame; break; }
+        return;
+    }
+    if (addr == 0x004EF7ECu) {   // the area change
+        if (!after) {
+            if (g_ac_t0) return;   // already inside one (nested or another thread): time the outer one
+            if (!msr_prof_on && g_ac_windows >= 60) return;   // the receipt has had its 60
+            if (!msr_prof_on) {   // a new window: clear the counts
+                g_ac_windows++; g_ac_frames = 0; g_ac_unmatched = 0;
+                g_ac_win0 = now_ns(); g_ac_ns = 0; g_ac_count = 0;
+                memset(g_prof, 0, sizeof g_prof);
+                g_prof_used = g_prof_lost = 0;
+                for (int k = 0; k < LED_COUNT; k++) g_ac_led0[k] = msr_led[k];
+                g_ac_layouts = 0; g_ac_lay_names[0] = 0;
+            }
+            g_ac_t0 = now_ns(); g_ac_sp = c->r[13];
+            g_ac_thread = sched_current_id();
+            msr_prof_on = 1;
+            return;
+        }
+        if (!g_ac_t0) return;
+        // the same thread leaving it: normally with the stack it came in with; one that left
+        // through an unwind (another stack) still ends it, so the window cannot stay open
+        if (c->r[13] != g_ac_sp) { if (sched_current_id() != g_ac_thread) return; g_ac_unmatched = 1; }
+        g_ac_ns += now_ns() - g_ac_t0;
+        g_ac_t0 = 0;
+        g_ac_count++;
+        return;
+    }
     if (addr == 0x001673D0u) {
         if (!after) {   // the name: the SafeString in r1 (its text pointer at +4)
             if (g_nlay_pend >= 8) return;
@@ -82,9 +141,15 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         led_add(LED_LAYOUTS, 1);
         g_lay[slot].holder = holder;
         g_lay[slot].layout = rd(holder);
+        g_lay[slot].calc = 0;
         snprintf(g_lay[slot].name, sizeof g_lay[slot].name, "%s", name);
         static int logged;
         if (logged < 200) { logged++; msr_receipt("ui: the game set up layout %s", name[0] ? name : "(no name)"); }
+        if (msr_prof_on) {   // test17: set up inside an area change window
+            g_ac_layouts++;
+            size_t L = strlen(g_ac_lay_names);
+            if (L + strlen(name) + 3 < sizeof g_ac_lay_names) snprintf(g_ac_lay_names + L, sizeof g_ac_lay_names - L, "%s%s", L ? ", " : "", name);
+        }
         return;
     }
     if (addr == 0x0048D088u) {
@@ -99,6 +164,48 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         if (g_ntask < 512) { g_task_gen[g_ntask] = g_title_gen; g_task_named[g_ntask] = 0; g_task[g_ntask++] = t; }
         else { g_task_gen[g_task_next] = g_title_gen; g_task_named[g_task_next] = 0; g_task[g_task_next] = t; g_task_next = (g_task_next + 1) % 512; }
     }
+}
+
+// test17: called at each new top-screen picture (os/hle_hid_gsp.c): an area change window ends
+// with the frame it happened in, and its receipt goes out.
+void albw_prof_frame_end(unsigned long long gap_ns) {
+    if (!msr_prof_on) return;
+    if (g_ac_t0 && ++g_ac_frames < 30) return;   // the area change is still running (half a second at most)
+    int cut = g_ac_t0 != 0;
+    if (cut) { g_ac_ns += now_ns() - g_ac_t0; g_ac_t0 = 0; }
+    msr_prof_on = 0;
+    int logged = (int)g_ac_windows;
+    unsigned long long d[LED_COUNT];
+    for (int k = 0; k < LED_COUNT; k++) d[k] = msr_led[k] - g_ac_led0[k];
+    u64 win = now_ns() - g_ac_win0;
+    unsigned long long hits = 0, misses = 0; unsigned bytes = 0;
+    void msr_fs_cache_stats(unsigned long long*, unsigned long long*, unsigned*);
+    msr_fs_cache_stats(&hits, &misses, &bytes);
+    msr_receipt("area change %d: the game's area change (004EF7EC) took %.1f ms on game thread %u (%u call%s); its frame took %.1f ms, %.1f ms from the change to the picture",
+                logged, g_ac_ns / 1e6, g_ac_thread, g_ac_count, g_ac_count == 1 ? "" : "s", gap_ns / 1e6, win / 1e6);
+    msr_receipt("  in that time: file reads %llu (%.1f ms, %llu KB), all service calls %.1f ms, game threads idle %.1f ms, thread switches %llu, new threads %llu, new textures %llu, texture loads %.1f ms, new translations %llu",
+                d[LED_FS_READS], d[LED_FS_NS] / 1e6, d[LED_FS_BYTES] / 1024, d[LED_IPC_NS] / 1e6, d[LED_IDLE_NS] / 1e6, d[LED_SWITCHES], d[LED_THREADS], d[LED_TEX_NEW], d[LED_TEX_LOAD_NS] / 1e6, d[LED_XC_BUILD]);
+    if (cut || g_ac_unmatched) msr_receipt("  (%s)", cut ? "the area change had not returned after 30 frames: counted up to here" : "it returned through an unwind");
+    msr_receipt("  layouts set up (%u): %s; file cache so far: %llu reads from memory, %llu from the SD card, %u KB kept",
+                g_ac_layouts, g_ac_layouts ? g_ac_lay_names : "none", hits, misses, bytes / 1024);
+    // the game functions called most in the window
+    static struct { u32 a, n; } top[30];
+    int nt = 0;
+    unsigned long long calls = 0;
+    for (int i = 0; i < PROF_SLOTS; i++) {
+        if (!g_prof[i].a) continue;
+        calls += g_prof[i].n;
+        int at;
+        if (nt < 30) at = nt++;
+        else if (g_prof[i].n > top[29].n) at = 29;
+        else continue;
+        top[at].a = g_prof[i].a; top[at].n = g_prof[i].n;
+        while (at > 0 && top[at].n > top[at - 1].n) { u32 ta = top[at].a, tn = top[at].n; top[at] = top[at - 1]; top[at - 1].a = ta; top[at - 1].n = tn; at--; }
+    }
+    char line[1000];
+    int o = snprintf(line, sizeof line, "  game calls: %llu to %u functions%s; most called:", calls, g_prof_used, g_prof_lost ? " (some not counted: table full)" : "");
+    for (int k = 0; k < nt && o < (int)sizeof line - 24; k++) o += snprintf(line + o, sizeof line - o, " %08X x%u", top[k].a, top[k].n);
+    msr_receipt("%s", line);
 }
 
 static int task_ok(u32 t, const char* want) {
@@ -120,30 +227,121 @@ static u32 find_main_task(void) {
 // ---- the bottom screen's buttons --------------------------------------------------------------
 static UiTarget g_work[64];
 static int g_nwork, g_budget;
-static void walk(const char* lay, u32 pane, int depth) {
-    if (depth > 14 || g_nwork >= 64 || --g_budget < 0 || !ok(pane, 0x98) || !is_code(rd32(pane))) return;
+
+// test17: where a pane is on the bottom screen. Its global matrix puts the pane's origin point on
+// the screen (+0x54, +0x64, centre origin, y up); the origin is the base position byte (+0x47):
+// bits 0-1 across (0 centre, 1 left edge, 2 right edge), bits 2-3 down (0 centre, 1 top, 2
+// bottom). Cloud run 15 memory: the map's zoom button B_BtnScope_00 is 54x52 with its origin at
+// the screen's top left (base position 05), so its centre is on screen, not at -4,0 (run028 left
+// it out for that).
+typedef struct { float x, y, w, h; } Rect;
+static float rdf(u32 a) { u32 v = rd32(a); float f; memcpy(&f, &v, 4); return f; }
+static Rect pane_rect(u32 pane) {
+    float m00 = rdf(pane + 0x48), m11 = rdf(pane + 0x5C), w = rdf(pane + 0x3C), h = rdf(pane + 0x40);
+    if (m00 < 0) m00 = -m00;
+    if (m11 < 0) m11 = -m11;
+    w *= m00; h *= m11;
+    float X = 160 + rdf(pane + 0x54), Y = 120 - rdf(pane + 0x64);
+    u8 bp = rd8(pane + 0x47);
+    Rect r = { X - w / 2, Y - h / 2, w, h };
+    if ((bp & 3) == 1) r.x = X; else if ((bp & 3) == 2) r.x = X - w;
+    if (((bp >> 2) & 3) == 1) r.y = Y; else if (((bp >> 2) & 3) == 2) r.y = Y - h;
+    return r;
+}
+static float overlap(Rect a, Rect b) {
+    float x0 = a.x > b.x ? a.x : b.x, x1 = a.x + a.w < b.x + b.w ? a.x + a.w : b.x + b.w;
+    float y0 = a.y > b.y ? a.y : b.y, y1 = a.y + a.h < b.y + b.h ? a.y + a.h : b.y + b.h;
+    return (x1 > x0 && y1 > y0) ? (x1 - x0) * (y1 - y0) : 0;
+}
+static int pane_ok(u32 pane) { return ok(pane, 0x98) && is_code(rd32(pane)); }
+static int is_art(u32 vt) { return vt == 0x006F00ECu || vt == 0x006F0090u || vt == 0x006C6380u; }   // picture, window, text
+// Something under this pane is drawn: a visible picture, window or text with alpha (the
+// button's own art). Within a few levels; whole subtrees under a hidden pane are not drawn.
+// With near: adds up the drawn art's overlap with near in *area (all of it) and returns 0.
+// g_art_budget is per button; when it runs out the answer is "drawn" (a button kept, not lost).
+static int g_art_budget;
+static int drawn_art(u32 pane, int depth, Rect* near, float* area) {
+    if (--g_art_budget < 0) { if (area) *area = 1e9f; return 1; }
+    if (depth > 5 || !pane_ok(pane) || !(rd8(pane + 0x44) & 1)) return 0;
+    if (is_art(rd32(pane)) && rd8(pane + 0x46)) {
+        if (!near) return 1;
+        *area += overlap(*near, pane_rect(pane));
+    }
+    u32 n = rd32(pane + 0x10), link = rd32(pane + 0x14), head = pane + 0x14;
+    for (u32 i = 0; i < n && i < 64 && link && link != head; i++) {
+        if (drawn_art(link - 4, depth + 1, near, area)) return 1;
+        link = rd(link);
+    }
+    return 0;
+}
+// The name after B_ up to its _NN number ("B_BtnScope_00" -> "BtnScope"), lower case.
+static void stem(const char* nm, char* out, int cap) {
+    int k = 0;
+    if (!nm[0] || !nm[1]) { out[0] = 0; return; }
+    const char* p = nm + 2;
+    for (; *p && k < cap - 1; p++, k++) out[k] = (char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
+    out[k] = 0;
+    char* u = strrchr(out, '_');
+    if (u && u[1] >= '0' && u[1] <= '9') *u = 0;
+}
+static int starts_ci(const char* s, const char* pre) {
+    for (; *pre; s++, pre++) { char c = *s >= 'A' && *s <= 'Z' ? *s + 32 : *s; if (c != *pre) return 0; }
+    return 1;
+}
+// test17: a touch area counts as a button the player sees only when its art is drawn. The game's
+// buttons are a bounding pane (invisible) next to the panes that draw them: B_BtnScope_00 beside
+// N_BtnScope_00, B_BtnKinSta_00 beside N_BtnKinsta_00 (hidden until Maiamai), the X and Y item
+// buttons' B_Btn_00 beside P_BtnIcon/P_Btn_02/P_Btn_03/N_Btn_00 (all hidden with no item set:
+// run028's highlights on empty spots at the right edge). So: siblings named like the button
+// (N_, P_, W_ or T_ plus the same name) decide; with none, any drawn art of a sibling that covers
+// part of the button does.
+static int button_drawn(u32 parent, u32 btn, Rect r) {
+    char pn[24], st[24];
+    g_art_budget = 600;
+    str_at(btn + 0x80, pn, sizeof pn);
+    stem(pn, st, sizeof st);
+    u32 n = rd32(parent + 0x10), link = rd32(parent + 0x14), head = parent + 0x14;
+    int named = 0;
+    for (u32 i = 0; i < n && i < 64 && link && link != head; i++, link = rd(link)) {
+        u32 sib = link - 4;
+        if (sib == btn || !pane_ok(sib)) continue;
+        char sn[24];
+        str_at(sib + 0x80, sn, sizeof sn);
+        if (!sn[0] || sn[1] != '_' || sn[0] == 'B' || !st[0] || !starts_ci(sn + 2, st)) continue;
+        named = 1;
+        if (drawn_art(sib, 0, 0, 0)) return 1;
+    }
+    if (named) return 0;
+    link = rd32(parent + 0x14);
+    for (u32 i = 0; i < n && i < 64 && link && link != head; i++, link = rd(link)) {
+        u32 sib = link - 4;
+        if (sib == btn || !pane_ok(sib)) continue;
+        char sn[24];
+        str_at(sib + 0x80, sn, sizeof sn);
+        if (sn[0] == 'B' && sn[1] == '_') continue;
+        float area = 0;
+        drawn_art(sib, 0, &r, &area);
+        if (area >= 0.25f * r.w * r.h) return 1;
+    }
+    return 0;
+}
+static void walk(const char* lay, u32 pane, u32 parent, int depth) {
+    if (depth > 14 || g_nwork >= 64 || --g_budget < 0 || !pane_ok(pane)) return;
     if (!(rd8(pane + 0x44) & 1)) return;   // hidden: and everything under it
     // test16: see-through (its alpha or the alpha it gets from above is 0): the game keeps the Items
     // screen's panel visible but fully transparent while it is closed (cloud run 5 memory: bytes
     // +0x45 and +0x46 are 00 closed, FF open), and run027's highlight landed on those slots
     if (!rd8(pane + 0x45) || !rd8(pane + 0x46)) return;
-    if (rd32(pane) == 0x006F01C0u) {   // a bounding pane: a touch area
-        float m00, m11, tx, ty, w, h;
-        u32 v;
-        v = rd32(pane + 0x48); memcpy(&m00, &v, 4);
-        v = rd32(pane + 0x5C); memcpy(&m11, &v, 4);
-        v = rd32(pane + 0x54); memcpy(&tx, &v, 4);
-        v = rd32(pane + 0x64); memcpy(&ty, &v, 4);
-        v = rd32(pane + 0x3C); memcpy(&w, &v, 4);
-        v = rd32(pane + 0x40); memcpy(&h, &v, 4);
-        if (m00 < 0) m00 = -m00;
-        if (m11 < 0) m11 = -m11;
-        w *= m00; h *= m11;
-        float cx = 160 + tx, cy = 120 - ty;
-        // test16: big touch surfaces (the whole map, the pin area) are not buttons: touch only
-        if (w >= 6 && h >= 6 && w <= 200 && h <= 150 && cx >= 0 && cx < 320 && cy >= 0 && cy < 240) {
+    if (rd32(pane) == 0x006F01C0u && parent) {   // a bounding pane: a touch area
+        Rect r = pane_rect(pane);
+        // on the screen: the part inside it (Gear and Items run off the bottom edge)
+        float x0 = r.x < 0 ? 0 : r.x, y0 = r.y < 0 ? 0 : r.y;
+        float x1 = r.x + r.w > 320 ? 320 : r.x + r.w, y1 = r.y + r.h > 240 ? 240 : r.y + r.h;
+        float vw = x1 - x0, vh = y1 - y0;
+        // big touch surfaces (the whole map, the pin area) are not buttons: touch only
+        if (vw >= 6 && vh >= 6 && r.w <= 200 && r.h <= 150 && vw * vh >= 0.4f * r.w * r.h && button_drawn(parent, pane, r)) {
             UiTarget* t = &g_work[g_nwork];
-            t->x = (short)(cx - w / 2); t->y = (short)(cy - h / 2); t->w = (short)w; t->h = (short)h;
+            t->x = (short)x0; t->y = (short)y0; t->w = (short)vw; t->h = (short)vh;
             int dup = 0;
             for (int k = 0; k < g_nwork; k++) {
                 UiTarget* o = &g_work[k];
@@ -161,27 +359,49 @@ static void walk(const char* lay, u32 pane, int depth) {
     }
     u32 n = rd32(pane + 0x10), link = rd32(pane + 0x14), head = pane + 0x14;
     for (u32 i = 0; i < n && i < 128 && link && link != head && g_budget > 0; i++) {
-        walk(lay, link - 4, depth + 1);
+        walk(lay, link - 4, pane, depth + 1);
         link = rd(link);
     }
 }
 
+static u32 g_open_frame;   // the ui frame the page opened
+static int in_use(int k) {
+    u32 c = g_lay[k].calc;
+    if (!c) return 0;
+    if (g_ui_frame - c <= 3) return 1;
+    return g_open_frame && c <= g_open_frame && g_open_frame - c <= 3;
+}
+// the bottom screen's own layouts (names end in B; Cm_ ones are system bits: HOME, skip), and the
+// field map's, which the game names without the B (run027: the map's zoom, Maiamai and world switch)
+static int cand(const char* nm) {
+    static const char* k_map[] = {"Gm_FieldMap", "Gm_PinMenuWindow", "Gm_WarpChoices", "Gm_AreaMapArrow", "Gm_Pin", "Gm_PinSticked", "Gm_KMapLight", "Gm_KMapDark"};
+    for (unsigned j = 0; j < sizeof k_map / sizeof k_map[0]; j++) if (!strcmp(nm, k_map[j])) return 1;
+    size_t L = strlen(nm);
+    return L >= 2 && nm[L - 1] == 'B' && strncmp(nm, "Cm_", 3);
+}
 static void build_targets(void) {
     g_nwork = 0;
-    g_budget = 3000;   // panes looked at per build, whatever the trees hold
+    g_budget = 6000;   // panes looked at per build, whatever the trees hold
+    // test17: only layouts the game calculated in the last few frames (Layout::CalculateMtx,
+    // 0040430C): one it keeps but is not using (the item balloon in cloud run 15 memory: every
+    // pane still at its first, untouched position) has no buttons on screen. If the game
+    // calculated none at all (the hook not working), all count as before.
+    // In use: calculated in the last 3 frames, or in the 3 frames before the page opened and not
+    // since (the port's pause can stop the game calculating the screens under TaskMainGame).
+    int any_calc = 0;
+    for (int k = 0; k < g_nlay; k++) if (cand(g_lay[k].name) && in_use(k)) any_calc = 1;
+    char skipped[200]; skipped[0] = 0;
     for (int k = 0; k < g_nlay; k++) {
         const char* nm = g_lay[k].name;
-        size_t L = strlen(nm);
-        // the bottom screen's own layouts (names end in B; Cm_ ones are system bits: HOME, skip),
-        // and the field map's, which the game names without the B (run027: the map's zoom, Maiamai
-        // and world switch never got a highlight)
-        static const char* k_map[] = {"Gm_FieldMap", "Gm_PinMenuWindow", "Gm_WarpChoices", "Gm_AreaMapArrow", "Gm_Pin", "Gm_PinSticked", "Gm_KMapLight", "Gm_KMapDark"};
-        int map = 0;
-        for (unsigned j = 0; j < sizeof k_map / sizeof k_map[0]; j++) if (!strcmp(nm, k_map[j])) map = 1;
-        if (!map && (L < 2 || nm[L - 1] != 'B' || !strncmp(nm, "Cm_", 3))) continue;
+        if (!cand(nm)) continue;
         u32 lay = rd(g_lay[k].holder);
         if (lay != g_lay[k].layout || !ok(lay, 0x20) || !is_code(rd32(lay))) continue;   // gone
-        walk(nm, rd(lay + 0x10), 0);
+        if (any_calc && !in_use(k)) {
+            size_t L = strlen(skipped);
+            if (L + strlen(nm) + 3 < sizeof skipped) snprintf(skipped + L, sizeof skipped - L, "%s%s", L ? ", " : "", nm);
+            continue;
+        }
+        walk(nm, rd(lay + 0x10), 0, 0);
     }
     mutexLock(&g_lock);
     memcpy(g_tgt, g_work, sizeof g_work);
@@ -195,7 +415,8 @@ static void build_targets(void) {
     if (h != last && logged < 40) {
         last = h;
         logged++;
-        msr_receipt("ui: bottom screen buttons (%d):", g_nwork);
+        msr_receipt("ui: bottom screen buttons (%d)%s%s%s:", g_nwork, any_calc ? "" : " (the game calculated no layouts: all checked)",
+                    skipped[0] ? "; layouts not in use: " : "", skipped);
         for (int k = 0; k < g_nwork; k++)
             msr_receipt("  %s %s at %d,%d size %dx%d", g_work[k].layout, g_work[k].pane, g_work[k].x, g_work[k].y, g_work[k].w, g_work[k].h);
     }
@@ -203,6 +424,12 @@ static void build_targets(void) {
 
 // Once per 3DS frame, on the game's side (between its threads).
 void albw_ui_tick(void) {
+    g_ui_frame++;
+    {   // test17: the frame the bottom screen page opened (in_use)
+        static int was;
+        if (g_page && !was) g_open_frame = g_ui_frame;
+        was = g_page;
+    }
     {   // test16: each task's name once it has one (what the game sets up when you enter an area)
         static int logged;
         for (int k = 0; k < g_ntask && logged < 400; k++) {
