@@ -288,10 +288,10 @@ void sched_switch(void) {
                     int gx = sched_async_busy();
                     u64 s0 = gx ? wall_ns() : 0;
                     nanosleep(&ts, 0);
-                    if (gx) msr_idle_gx_ns += wall_ns() - s0;
+                    if (gx) { u64 dg = wall_ns() - s0; msr_idle_gx_ns += dg; led_add(LED_IDLE_GX_NS, dg); }
                     rt_update();
                 }
-                msr_idle_ns += wall_ns() - w0;
+                { u64 di = wall_ns() - w0; msr_idle_ns += di; led_add(LED_IDLE_NS, di); }
                 if (woken) continue;   // deliver it and see who is ready
                 if (g_now_ns < target) g_now_ns = target;
             }
@@ -319,6 +319,7 @@ void sched_switch(void) {
         }
         if (next == me) return;
         g_switches++;
+        led_add(LED_SWITCHES, 1);
         g_cur = next;
         pthread_cond_signal(&next->cv);
         while (g_cur != me) pthread_cond_wait(&me->cv, &g_baton);

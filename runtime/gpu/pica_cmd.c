@@ -625,6 +625,7 @@ static void draw(int indexed) {
     eye_draw_done();   // a right eye draw sent to the left eye's images: its targets back
 }
 static void draw_inner(int indexed) {
+    led_add(LED_DRAWS, 1);
     const u32* r = g_pica.reg;
     {   // receipt: how often a draw's state is the same as the draw before it in the same list
         static unsigned sv = ~0u, ls = ~0u;
@@ -875,6 +876,7 @@ void pica_blobstats_report(void) {
 #define BS_END() (void)0
 #endif
 void pica_run_list(u32 vaddr, u32 size) {
+    led_add(LED_LISTS, 1);
     g_pica.lists++;
     pica_list_serial++;
     state_regs_init();

@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test15"
+#define MSR_VERSION "0.0.1 test16"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -284,6 +284,15 @@ static int g_out_shot;
 static char g_out_shot_tag[48];
 static char g_run_dir[128];
 static DkMemBlock g_out_mem;   // top-screen pictures shown from the scaler's picture, and not
+// test16: a picture of the Switch output after a slow frame, then one more (os/hle_hid_gsp.c)
+static char g_hitch_next[48];
+int msr_hitch_shot(const char* tag) {   // 1: both pictures will be taken
+    if (__atomic_load_n(&g_out_shot, __ATOMIC_ACQUIRE) || !g_debug) return 0;
+    snprintf(g_out_shot_tag, sizeof g_out_shot_tag, "%s", tag);
+    snprintf(g_hitch_next, sizeof g_hitch_next, "%s_next", tag);
+    __atomic_store_n(&g_out_shot, 1, __ATOMIC_RELEASE);
+    return 1;
+}
 static u64 g_present_acquire_ns, g_present_fence_ns;   // switch-test5: present() split per report
 static u64 g_audio_gap_max_ns;
 static void present(void) {
@@ -299,6 +308,7 @@ static void present(void) {
     last_layout = g_set.layout;
     seen[0] = msr_fb[0].swaps; seen[1] = msr_fb[1].swaps;
     MSR_PERF_BEGIN(PERF_PRESENT);
+    u64 led_p0 = armTicksToNs(armGetSystemTick());
     // the GPU renderer converts the screens on the GPU from its copy of VRAM; otherwise (or for a
     // framebuffer outside VRAM) the CPU does it
     DkGpuAddr up = dkMemBlockGetGpuAddr(g_up_mem);
@@ -441,10 +451,11 @@ static void present(void) {
     mutexUnlock(&g_qlock);
     u64 pf0 = armTicksToNs(armGetSystemTick());
     dkFenceWait(&done, -1);
-    g_present_fence_ns += armTicksToNs(armGetSystemTick()) - pf0;
+    { u64 dw = armTicksToNs(armGetSystemTick()) - pf0; g_present_fence_ns += dw; led_add(LED_PRESENT_WAIT_NS, dw); }
     dkCmdBufClear(g_cmd);
     if (g_out_shot == 2) {   // rows bottom to top there (the output is shown upside down)
-        g_out_shot = 0;
+        // test16: g_out_shot stays 2 until the save and the hand-off below are done, so a hitch
+        // request from the game thread cannot rename a picture that is being saved
         const u32* src = (const u32*)dkMemBlockGetCpuAddr(g_out_mem);
         armDCacheFlush((void*)src, FB_W * FB_H * 4);
         u8* rgb = malloc(FB_W * FB_H * 3);
@@ -462,8 +473,14 @@ static void present(void) {
             free(rgb);
             msr_receipt("  picture of the Switch output saved: %s_screen.png", g_out_shot_tag);
         }
+        if (g_hitch_next[0]) {   // test16: and the screen after it
+            snprintf(g_out_shot_tag, sizeof g_out_shot_tag, "%s", g_hitch_next);
+            g_hitch_next[0] = 0;
+            __atomic_store_n(&g_out_shot, 1, __ATOMIC_RELEASE);
+        } else __atomic_store_n(&g_out_shot, 0, __ATOMIC_RELEASE);
     }
     MSR_PERF_END(PERF_PRESENT);
+    led_add(LED_PRESENT_NS, armTicksToNs(armGetSystemTick()) - led_p0);
 }
 
 // ---- audio: the DSP's 32728 Hz mix, resampled to 48 kHz -----------------------------------------
@@ -497,6 +514,7 @@ static void* audio_thread(void* arg) {
             static u64 last;
             u64 now = armTicksToNs(armGetSystemTick());
             if (last && now - last > g_audio_gap_max_ns) g_audio_gap_max_ns = now - last;
+            if (last && now - last > 45000000ull) led_add(LED_AUDIO_LATE, 1);   // a buffer refilled later than 1.5 buffers
             last = now;
         }
         if (!done) continue;

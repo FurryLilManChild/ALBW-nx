@@ -184,6 +184,60 @@ static pthread_cond_t g_job_cv = PTHREAD_COND_INITIALIZER;
 #define IRQS 1024
 static volatile u8 g_irq_ring[IRQS];
 static volatile u32 g_irq_head, g_irq_tail;   // head: worker writes, tail: guest delivers
+// test16: a slow frame (more than 25 ms between the game's top-screen pictures) gets two receipt
+// lines: what the frame ledger (msr_log.h) grew by in that frame and in the frame before it. Up to
+// 250 slow frames per run; the first 6 also get a picture of the Switch output (main_nx.c), and the
+// second after it; the half second after a picture is skipped (saving it stalls the screen).
+static const char* k_led_names[LED_COUNT] = {
+    "ipc", "ipc ms", "fs ms", "fs reads", "fs KB", "fs opens", "dsp ms", "gsp ms", "other svc ms",
+    "game idle ms", "idle on gfx ms", "thread switches", "allocs", "new threads", "sleeps",
+    "layouts set up", "tasks set up", "cmd lists", "draws", "gx cmds", "gfx thread busy ms",
+    "recording ms", "flushes", "new targets", "target resets", "new textures", "texture loads", "texture load ms", "texture KB",
+    "images set up", "image descriptors", "new translations", "fs misses", "fs close matches", "new vertex shaders", "pool wait ms",
+    "present ms", "present wait ms", "audio late"};
+static void led_line(char* out, int cap, const unsigned long long* d) {
+    int o = 0;
+    for (int k = 0; k < LED_COUNT && o < cap - 40; k++) {
+        if (!d[k]) continue;
+        const char* n = k_led_names[k];
+        size_t L = strlen(n);
+        unsigned long long v = d[k];
+        if (L > 3 && !strcmp(n + L - 3, " ms")) { o += snprintf(out + o, cap - o, "%s %.1f, ", n, v / 1e6); continue; }
+        if (L > 3 && !strcmp(n + L - 3, " KB")) v /= 1024;
+        o += snprintf(out + o, cap - o, "%s %llu, ", n, v);
+    }
+    if (o >= 2) out[o - 2] = 0; else out[0] = 0;
+}
+static void hitch_ledger(unsigned long long now, unsigned long long gap) {
+    static unsigned long long prev[LED_COUNT], prev_d[LED_COUNT], quiet_until;
+    static unsigned frame, logged, shots;
+    unsigned long long cur[LED_COUNT], d[LED_COUNT];
+    for (int k = 0; k < LED_COUNT; k++) { cur[k] = msr_led[k]; d[k] = cur[k] - prev[k]; }
+    frame++;
+    extern volatile u32 msr_frame_limit_ms;   // 16 at 60 fps, 33 at 30 fps: slow means 9 ms past it
+    unsigned long long slow = (msr_frame_limit_ms + 9) * 1000000ull;
+    if (gap > slow && now >= quiet_until && logged < 250 && frame > 1) {
+        logged++;
+        char a[1400], b[1400];
+        led_line(a, sizeof a, d);
+        led_line(b, sizeof b, prev_d);
+        msr_receipt("hitch: frame %u took %.1f ms (game time %.2f s): %s", frame, gap / 1e6, sched_now_ns() / 1e9, a);
+        msr_receipt("  the frame before: %s", b);
+        int msr_hitch_shot(const char* tag) __attribute__((weak));
+        if (msr_hitch_shot && shots < 6) {
+            char tag[32];
+            snprintf(tag, sizeof tag, "hitch%u", shots + 1);
+            if (msr_hitch_shot(tag)) {
+                shots++;
+                msr_receipt("  (pictures of the next two screens: %s_screen.png and %s_next_screen.png)", tag, tag);
+                quiet_until = now + 1000000000ull;   // saving two pictures can stall the screen itself
+            }
+        }
+    }
+    memcpy(prev, cur, sizeof prev);
+    if (gap) memcpy(prev_d, d, sizeof prev_d);
+    else memset(prev_d, 0, sizeof prev_d);   // the first frame after a pause: its totals cover the pause
+}
 unsigned long long msr_gx_busy_ns;            // the graphics thread's time on commands (speed report)
 static unsigned long long mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned long long)t.tv_sec * 1000000000ull + t.tv_nsec; }
 
@@ -239,6 +293,7 @@ int msr_gx_trace(void) {
 
 void gx_execute(u32 id, u32* d);
 static void gx_command(u32 entry) {
+    led_add(LED_GX_CMDS, 1);
     u32 id = rd32(entry) & 0xFF, d[7];
     for (int k = 0; k < 7; k++) d[k] = rd32(entry + 4 + 4 * k);
     msr_capture_gx(id, d);
@@ -373,7 +428,7 @@ static void* gx_worker(void* arg) {
             job_run(&g_jobs[g_job_tail % JOBS]);
             __atomic_store_n(&g_job_tail, g_job_tail + 1, __ATOMIC_RELEASE);
         }
-        msr_gx_busy_ns += mono_ns() - t0;
+        { unsigned long long db = mono_ns() - t0; msr_gx_busy_ns += db; led_add(LED_GX_BUSY_NS, db); }
     }
     return 0;
 }
@@ -517,6 +572,7 @@ static void gsp_latch_framebuffers(void) {
             extern volatile int sched_resumed;
             unsigned long long now = mono_ns();
             if (sched_resumed) { sched_resumed = 0; last = 0; }   // after the port menu
+            hitch_ledger(now, last ? now - last : 0);
             if (last) {
                 unsigned long long gap = now - last;
                 msr_frame_gaps[0]++;

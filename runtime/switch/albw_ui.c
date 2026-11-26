@@ -38,6 +38,7 @@ static int g_paused_by_us;
 static u32 g_last_set;
 static u32 g_main_task;
 static unsigned g_title_gen, g_task_gen[512];   // the title count when each task was set up
+static u8 g_task_named[512];   // test16: its name went to the receipt
 
 int msr_mem_page_ok(u32 addr);   // os/mem.c: the page is mapped (game pointers are checked before every read)
 static int ok(u32 a, u32 n) {
@@ -78,6 +79,7 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         if (slot < 0 && g_nlay < 256) slot = g_nlay++;
         for (int k = 0; slot < 0 && k < g_nlay; k++) if (rd(g_lay[k].holder) != g_lay[k].layout) slot = k;   // full: a layout that is gone
         if (slot < 0) return;
+        led_add(LED_LAYOUTS, 1);
         g_lay[slot].holder = holder;
         g_lay[slot].layout = rd(holder);
         snprintf(g_lay[slot].name, sizeof g_lay[slot].name, "%s", name);
@@ -91,10 +93,11 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         for (int k = g_ntask_pend - 1; k >= 0; k--) if (g_task_pend[k].sp == c->r[13]) { e = k; break; }
         if (e < 0) return;
         u32 t = g_task_pend[e].task;
+        led_add(LED_TASKS, 1);
         g_task_pend[e] = g_task_pend[--g_ntask_pend];
-        for (int k = 0; k < g_ntask; k++) if (g_task[k] == t) { g_task_gen[k] = g_title_gen; return; }
-        if (g_ntask < 512) { g_task_gen[g_ntask] = g_title_gen; g_task[g_ntask++] = t; }
-        else { g_task_gen[g_task_next] = g_title_gen; g_task[g_task_next] = t; g_task_next = (g_task_next + 1) % 512; }
+        for (int k = 0; k < g_ntask; k++) if (g_task[k] == t) { g_task_gen[k] = g_title_gen; g_task_named[k] = 0; return; }
+        if (g_ntask < 512) { g_task_gen[g_ntask] = g_title_gen; g_task_named[g_ntask] = 0; g_task[g_ntask++] = t; }
+        else { g_task_gen[g_task_next] = g_title_gen; g_task_named[g_task_next] = 0; g_task[g_task_next] = t; g_task_next = (g_task_next + 1) % 512; }
     }
 }
 
@@ -120,6 +123,10 @@ static int g_nwork, g_budget;
 static void walk(const char* lay, u32 pane, int depth) {
     if (depth > 14 || g_nwork >= 64 || --g_budget < 0 || !ok(pane, 0x98) || !is_code(rd32(pane))) return;
     if (!(rd8(pane + 0x44) & 1)) return;   // hidden: and everything under it
+    // test16: see-through (its alpha or the alpha it gets from above is 0): the game keeps the Items
+    // screen's panel visible but fully transparent while it is closed (cloud run 5 memory: bytes
+    // +0x45 and +0x46 are 00 closed, FF open), and run027's highlight landed on those slots
+    if (!rd8(pane + 0x45) || !rd8(pane + 0x46)) return;
     if (rd32(pane) == 0x006F01C0u) {   // a bounding pane: a touch area
         float m00, m11, tx, ty, w, h;
         u32 v;
@@ -133,13 +140,15 @@ static void walk(const char* lay, u32 pane, int depth) {
         if (m11 < 0) m11 = -m11;
         w *= m00; h *= m11;
         float cx = 160 + tx, cy = 120 - ty;
-        if (w >= 6 && h >= 6 && w < 330 && h < 250 && cx >= 0 && cx < 320 && cy >= 0 && cy < 240) {
+        // test16: big touch surfaces (the whole map, the pin area) are not buttons: touch only
+        if (w >= 6 && h >= 6 && w <= 200 && h <= 150 && cx >= 0 && cx < 320 && cy >= 0 && cy < 240) {
             UiTarget* t = &g_work[g_nwork];
             t->x = (short)(cx - w / 2); t->y = (short)(cy - h / 2); t->w = (short)w; t->h = (short)h;
             int dup = 0;
             for (int k = 0; k < g_nwork; k++) {
                 UiTarget* o = &g_work[k];
-                if (abs(o->x - t->x) < 3 && abs(o->y - t->y) < 3 && abs(o->w - t->w) < 3 && abs(o->h - t->h) < 3) dup = 1;
+                int dx = (o->x + o->w / 2) - (t->x + t->w / 2), dy = (o->y + o->h / 2) - (t->y + t->h / 2);
+                if (dx < 9 && dx > -9 && dy < 9 && dy > -9) dup = 1;   // the same button twice (a part and its frame)
             }
             if (!dup) {
                 snprintf(t->layout, sizeof t->layout, "%s", lay);
@@ -163,8 +172,13 @@ static void build_targets(void) {
     for (int k = 0; k < g_nlay; k++) {
         const char* nm = g_lay[k].name;
         size_t L = strlen(nm);
-        // the bottom screen's own layouts (names end in B); Cm_ ones are system bits (HOME, skip)
-        if (L < 2 || nm[L - 1] != 'B' || !strncmp(nm, "Cm_", 3)) continue;
+        // the bottom screen's own layouts (names end in B; Cm_ ones are system bits: HOME, skip),
+        // and the field map's, which the game names without the B (run027: the map's zoom, Maiamai
+        // and world switch never got a highlight)
+        static const char* k_map[] = {"Gm_FieldMap", "Gm_PinMenuWindow", "Gm_WarpChoices", "Gm_AreaMapArrow", "Gm_Pin", "Gm_PinSticked", "Gm_KMapLight", "Gm_KMapDark"};
+        int map = 0;
+        for (unsigned j = 0; j < sizeof k_map / sizeof k_map[0]; j++) if (!strcmp(nm, k_map[j])) map = 1;
+        if (!map && (L < 2 || nm[L - 1] != 'B' || !strncmp(nm, "Cm_", 3))) continue;
         u32 lay = rd(g_lay[k].holder);
         if (lay != g_lay[k].layout || !ok(lay, 0x20) || !is_code(rd32(lay))) continue;   // gone
         walk(nm, rd(lay + 0x10), 0);
@@ -189,6 +203,18 @@ static void build_targets(void) {
 
 // Once per 3DS frame, on the game's side (between its threads).
 void albw_ui_tick(void) {
+    {   // test16: each task's name once it has one (what the game sets up when you enter an area)
+        static int logged;
+        for (int k = 0; k < g_ntask && logged < 400; k++) {
+            if (g_task_named[k] || g_task_gen[k] != g_title_gen) continue;   // set up before the last title screen: may be gone
+            char nm[32];
+            str_at(rd(g_task[k] + 0x28), nm, sizeof nm);
+            if (!nm[0]) continue;
+            g_task_named[k] = 1;
+            logged++;
+            msr_receipt("ui: the game set up task %s", nm);
+        }
+    }
     u32 t = find_main_task();
     int was = g_gameplay;
     g_gameplay = t != 0;

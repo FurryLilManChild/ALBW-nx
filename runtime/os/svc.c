@@ -128,6 +128,7 @@ void msr_svc(Cpu* c, u32 imm) {
     }
     switch (imm) {
     case 0x01: {  // ControlMemory(op, addr0, addr1, size, perm) -> r1 = address
+        led_add(LED_ALLOCS, 1);
         u32 op = r[0], addr0 = r[1], size = r[3];
         u32 base = op & 0x10000 ? MSR_LINEAR_BASE : MSR_HEAP_BASE;
         if ((op & 0xFF) == 3) {  // COMMIT
@@ -154,6 +155,7 @@ void msr_svc(Cpu* c, u32 imm) {
         msr_receipt("stopped: the game called ExitProcess");
         msr_fatal(0, "ExitProcess");
     case 0x08: {  // CreateThread(priority, entry, arg, stack top, core) -> r1 = handle
+        led_add(LED_THREADS, 1);
         u32 h = sched_create_thread(c, r[0], r[1], r[2], r[3], (s32)r[4]);
         r[0] = h ? 0 : 0xC860180Au; r[1] = h;
         if (h) sched_after_signal(c);
@@ -163,6 +165,7 @@ void msr_svc(Cpu* c, u32 imm) {
         sched_exit_thread();
         return;
     case 0x0A:  // SleepThread(ns in r0:r1)
+        led_add(LED_SLEEPS, 1);
         sched_sleep(c, (s64)((u64)r[1] << 32 | r[0]));
         return;
     case 0x0B: {  // GetThreadPriority(handle in r1) -> r1
@@ -268,9 +271,14 @@ void msr_svc(Cpu* c, u32 imm) {
         {   // test12b: CPU time answering the game's service requests (the receipt's CPU split)
             extern unsigned long long msr_ipc_ns, msr_ipc_n;
             unsigned long long t0 = msr_now_ns();
-            ipc(c, r[0]);
-            msr_ipc_ns += msr_now_ns() - t0;
+            u32 hnd = r[0];
+            ipc(c, hnd);
+            unsigned long long dt = msr_now_ns() - t0;
+            msr_ipc_ns += dt;
             msr_ipc_n++;
+            led_add(LED_IPC_N, 1); led_add(LED_IPC_NS, dt);
+            const char* nm = handle_name(hnd);   // test16 ledger: which service the time went to
+            led_add(!strncmp(nm, "fs", 2) ? LED_FS_NS : !strncmp(nm, "dsp", 3) ? LED_DSP_NS : !strncmp(nm, "gsp", 3) ? LED_GSP_NS : LED_OTHER_NS, dt);
         }
         r[0] = 0;
         sched_after_signal(c);   // a service may have woken a higher-priority thread

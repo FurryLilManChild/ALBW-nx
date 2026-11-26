@@ -299,6 +299,7 @@ static int fs_file(Ipc* q, KObject* o) {
         }
         { extern volatile u32 msr_work_done; msr_work_done++; }
         msr_log("fs: read %X bytes at %llX -> %08X (%X read)", size, (unsigned long long)off, dst, got);
+        led_add(LED_FS_READS, 1); led_add(LED_FS_BYTES, got);
         ipc_set(q, 0, IPC_HDR(0x0802, 2, 2));
         ipc_set(q, 1, 0);
         ipc_set(q, 2, got);
@@ -439,6 +440,7 @@ int svc_fs(Ipc* q) {
         return 1;
     }
     case 0x0803: {  // OpenFileDirectly(transaction, archive id, archive path type/size, file path
+        led_add(LED_FS_OPENS, 1);
                     // type/size, flags, attributes, archive path, file path)
         u32 err = 0;
         u32 h = open_file(ipc_get(q, 2), ipc_get(q, 5), ipc_get(q, 12), ipc_get(q, 6), ipc_get(q, 7), &err);
@@ -463,6 +465,7 @@ int svc_fs(Ipc* q) {
         return 1;
     }
     case 0x0802: {  // OpenFile(transaction, archive handle u64, path type/size, flags, attributes, path)
+        led_add(LED_FS_OPENS, 1);
         u32 err = 0;
         u32 h = open_file(archive_of(q, 2), ipc_get(q, 4), ipc_get(q, 9), ipc_get(q, 5), ipc_get(q, 6), &err);
         if (!h) { ipc_error(q, err); return 1; }

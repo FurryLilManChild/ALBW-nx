@@ -119,3 +119,5 @@ void msr_perf_report(double seconds) {
     }
     msr_receipt("  time per %.1f s: %s", seconds, n ? line : "(nothing measured)");
 }
+
+volatile unsigned long long msr_led[LED_COUNT];   // test16 frame ledger (msr_log.h)

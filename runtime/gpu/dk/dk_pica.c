@@ -54,7 +54,7 @@ static DkGpuAddr g_rb_gpu;
 static DkCmdBuf g_cmd;
 static DkShader g_vsh, g_fsh, g_test_vsh;
 static unsigned g_img_epoch;   // test14: moves whenever an image is set up (kept descriptors go)
-#define IMG_INIT(...) (g_img_epoch++, dkImageInitialize(__VA_ARGS__))
+#define IMG_INIT(...) (g_img_epoch++, led_add(LED_IMG_INIT, 1), dkImageInitialize(__VA_ARGS__))
 static void xc_clear(void);   // test14: kept structure translations go
 static volatile unsigned g_force_version;
 static unsigned g_fs_near;   // draws on a close match while their shader compiled (per report)
@@ -669,6 +669,7 @@ static void surf_readback(Surf* s) {
 // cleared (this game clears them every frame).
 static u32 g_img_floor;
 static void surf_reset_all(void) {
+    led_add(LED_SURF_RESET, 1);
     g_x.valid = 0;   // Option A: kept surfaces go
     xc_clear();
     g_why = WHY_RESET;
@@ -690,6 +691,7 @@ static Surf* surf_get(u32 addr, u32 w, u32 h, u32 fmt, int depth) {
         if (!s->used && !free_s) free_s = s;
     }
     if (!free_s) { surf_reset_all(); free_s = &g_surf[0]; }
+    led_add(LED_SURF_NEW, 1);
     Surf* s = free_s;
     DkImageLayoutMaker lm;
     DkImageLayout lay;
@@ -982,6 +984,7 @@ static void decode_texture(const u8* src, u32 fmt, u32 w, u32 h, u8* dst) {
 }
 
 static void tex_create(Tex* t, u32 w, u32 h) {
+    led_add(LED_TEX_NEW, 1);
     DkImageLayoutMaker lm;
     DkImageLayout lay;
     dkImageLayoutMakerDefaults(&lm, g_dev);
@@ -1057,9 +1060,11 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     hit->hash = hs;
     hit->checked_frame = g_frame;
     MSR_PERF_BEGIN(PERF_TEX_UPLOAD);
+    u64 tl0 = armGetSystemTick();
     u32 off = dyn_alloc(w * h * 4, 256);
     decode_texture(g_mem + v, fmt, w, h, g_dyn_cpu + off);
     MSR_PERF_END(PERF_TEX_UPLOAD);
+    led_add(LED_TEX_LOADS, 1); led_add(LED_TEX_BYTES, w * h * 4); led_add(LED_TEX_LOAD_NS, armTicksToNs(armGetSystemTick() - tl0));
     DkImageView iv;
     dkImageViewDefaults(&iv, &hit->img);
     DkCopyBuf cb = {g_dyn_gpu + off, 0, 0};
@@ -1110,7 +1115,7 @@ static void cmd_out_of_memory(void* user, DkCmdBuf cmd, size_t need) { (void)use
 
 static u64 g_t_flush;
 static void flush_body(int wait);
-static void flush(int wait) { u64 t0 = armGetSystemTick(); flush_body(wait); g_t_flush += armGetSystemTick() - t0; }
+static void flush(int wait) { led_add(LED_FLUSHES, 1); u64 t0 = armGetSystemTick(); flush_body(wait); g_t_flush += armGetSystemTick() - t0; }
 static void flush_body(int wait) {
     ts_mark(TS_NONE);   // the end of the list's last segment
     u64 lk0 = armTicksToNs(armGetSystemTick());
@@ -1123,7 +1128,7 @@ static void flush_body(int wait) {
     pic_publish();   // under the queue lock: the main thread's present goes after this submit
     dkQueueSignalFence(g_q, &g_last_fence, false);
     dkQueueFlush(g_q);
-    if (wait) { MSR_PERF_BEGIN(PERF_GPU_WAIT); dkQueueWaitIdle(g_q); MSR_PERF_END(PERF_GPU_WAIT); }
+    if (wait) { MSR_PERF_BEGIN(PERF_GPU_WAIT); u64 w0 = armGetSystemTick(); dkQueueWaitIdle(g_q); MSR_PERF_END(PERF_GPU_WAIT); led_add(LED_POOL_WAIT_NS, armTicksToNs(armGetSystemTick() - w0)); }
     mutexUnlock(g_qlock);
     for (u32 k = 0; k < g_list_n; k++) {
         g_chunk_fence[g_list_chunks[k]] = g_last_fence;
@@ -1319,6 +1324,7 @@ static void image_desc(DkImageDescriptor* out, DkImage* im) {
     c->im = im; c->epoch = g_img_epoch;
     *out = c->d;
     g_idc_builds++;
+    led_add(LED_IDESC, 1);
 }
 #define SDC_N 256
 typedef struct { u64 key; int used; DkSamplerDescriptor d; } SDesc;
@@ -1662,6 +1668,7 @@ static int dk_draw(int indexed) {
             }
             if (!e->standin && xk.fv == g_force_version) xc_put(&xk, skey, e);
             g_xc_builds++;
+            led_add(LED_XC_BUILD, 1);
         }
     }
     sh[0] = e->sh[0]; sh[1] = e->sh[1]; ez = e->ez;
@@ -2334,13 +2341,13 @@ static const DkShader* fs_select(int* ez) {
     if (g_jobs_live) fs_compile_poll();
     if (seen_version != g_force_version) { seen_version = g_force_version; last = 0; }
     if (last && key == last_key) {
-        if (last == &g_fsh) g_fs_misses++; else g_fs_hits++;
+        if (last == &g_fsh) { g_fs_misses++; led_add(LED_FS_MISS, 1); } else g_fs_hits++;
         *ez = last_ez;
         if (last_ez) g_ez_draws++;
         return last;
     }
     *ez = 0;
-    if (g_force_fs_general) { g_fs_misses++; last_key = key; last_ez = 0; return last = &g_fsh; }
+    if (g_force_fs_general) { { g_fs_misses++; led_add(LED_FS_MISS, 1); } last_key = key; last_ez = 0; return last = &g_fsh; }
     const DkShader* sh;
     int got_ez = want_ez;
     if (!(sh = pack_find(key)) && !(sh = rt_find(key))) {
@@ -2365,11 +2372,11 @@ static const DkShader* fs_select(int* ez) {
     if (compile_request(key, 0, want_ez)) {
         last = 0;   // the next draw checks again
         const DkShader* nsh = nearest_fs(base);
-        if (nsh) { g_fs_near++; g_sel_standin = 1; return nsh; }
+        if (nsh) { g_fs_near++; led_add(LED_FS_NEAR, 1); g_sel_standin = 1; return nsh; }
         g_fs_waits++;
         return &g_fsh;
     }
-    g_fs_misses++;
+    { g_fs_misses++; led_add(LED_FS_MISS, 1); }
     last_key = key; last_ez = 0;
     return last = &g_fsh;
 }
@@ -2633,6 +2640,7 @@ static int compile_request(u64 key, int vert, int ez) {
         for (int k = 0; k < 7; k++) c.outmap[k] = r[0x50 + k];
         const char* why = 0;
         src = vsgen_glsl(&c, &why);
+        led_add(LED_VS_NEW, 1);
         if (!src) {
             if (g_nfailed < 256) g_failed[g_nfailed++] = key;
             msr_receipt("gpu: vertex shader %016llX cannot be translated (%s); it stays on the interpreter", (unsigned long long)key, why ? why : "?");
@@ -2728,7 +2736,7 @@ static void shader_load(DkShader* sh, const u8* code, u32 size, u32* code_off) {
 // is reading the game's command lists.
 static u64 g_t_draw, g_t_gx, g_t_latch;
 // (submits inside them count only as submitting: their time is taken out of the caller's)
-static int dk_draw_timed(int indexed) { u64 f0 = g_t_flush, t0 = armGetSystemTick(); int r = dk_draw(indexed); g_t_draw += armGetSystemTick() - t0 - (g_t_flush - f0); return r; }
+static int dk_draw_timed(int indexed) { u64 f0 = g_t_flush, t0 = armGetSystemTick(); int r = dk_draw(indexed); u64 d = armGetSystemTick() - t0 - (g_t_flush - f0); g_t_draw += d; led_add(LED_REC_NS, armTicksToNs(d)); return r; }
 static int dk_gx_timed(int op, const u32* d) { u64 f0 = g_t_flush, t0 = armGetSystemTick(); int r = dk_gx(op, d); g_t_gx += armGetSystemTick() - t0 - (g_t_flush - f0); return r; }
 static void dk_latch_timed(int screen) { u64 f0 = g_t_flush, t0 = armGetSystemTick(); dk_latch(screen); g_t_latch += armGetSystemTick() - t0 - (g_t_flush - f0); }
 void dkr_cpu_split(unsigned out_ms[4]) {
