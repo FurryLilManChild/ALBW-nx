@@ -461,6 +461,7 @@ unsigned msr_frame_records(u32 first, u32 last, void* out, unsigned cap) {
 unsigned msr_frame_record_size(void) { return (unsigned)sizeof(FrameRec); }
 
 volatile u32 msr_game_pics;   // test20 (switch/albw_ui.c first calls)
+volatile u32 msr_hold_pic;    // test21: a top-screen picture not to show (switch/albw_ui.c, old area retired)
 static void latch_renderer(const GxJob* j);
 static void job_run(const GxJob* j) {
     if (j->kind == JOB_GX) {
@@ -643,6 +644,14 @@ static void gsp_latch_framebuffers(void) {
                 if (gap > msr_frame_worst_ns) msr_frame_worst_ns = gap;
             }
             last = now;
+        }
+        if (screen == 0 && msr_hold_pic && msr_game_pics == msr_hold_pic) {
+            // test21: this picture is the one drawn with parts missing after the game retires the old
+            // area: the Switch keeps the previous one (the game is told it was shown as usual)
+            msr_hold_pic = 0;
+            static unsigned held;
+            if (held++ < 100) msr_receipt("flash: held back game picture %u (the second after the old area was retired)", msr_game_pics);
+            continue;   // after the timing above, so the next gap is a normal one
         }
         if (g_async) job_push(&j); else latch_renderer(&j);
     }

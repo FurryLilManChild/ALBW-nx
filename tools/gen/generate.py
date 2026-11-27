@@ -172,7 +172,7 @@ PATCH_EXPECT = {}
 #             the port knows each 2D screen by the name the game gives it (switch/albw_ui.c)
 #   0048D088: the game's task setup (r0 the task; its update node at +0x6C): the port finds the
 #             game's TaskMainGame by name and pauses it while the bottom screen page is up
-FN_HOOKS = {0x001673D0, 0x0048D088, 0x0040430C, 0x004EF7EC}   # layout setup, task setup, layout CalculateMtx, area change
+FN_HOOKS = {0x001673D0, 0x0048D088, 0x0040430C, 0x004EF7EC, 0x004EF004}   # layout setup, task setup, layout CalculateMtx, area change, old area retired
 # test18: game library functions run as the Switch's own code instead (runtime/cpu/native.c).
 # Each was read in the game's code first and matches the C function exactly in what callers see:
 #   0010FBAC strcmp: compares unsigned bytes up to the first difference or zero; r0 = the sign of

@@ -114,6 +114,16 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         for (int k = 0; k < g_nlay; k++) if (g_lay[k].layout == lay) { g_lay[k].calc = g_ui_frame; break; }
         return;
     }
+    if (addr == 0x004EF004u) {   // test21: the scene manager retires the old area (end of the scroll)
+        // Runs 030 to 034: the second top-screen picture after this call comes out with parts of the
+        // world missing (replays: draws and order normal, so it is the game's own drawing). The
+        // port keeps the previous picture on screen for that one (os/hle_hid_gsp.c). A workaround,
+        // not a fix: why the game draws that frame so is not known yet.
+        if (after) return;
+        extern volatile u32 msr_game_pics, msr_hold_pic;
+        msr_hold_pic = msr_game_pics + 2;
+        return;
+    }
     if (addr == 0x004EF7ECu) {   // the area change
         if (!after) {
             if (g_ac_t0) return;   // already inside one (nested or another thread): time the outer one
@@ -134,7 +144,7 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
             g_ac_t0 = now_ns(); g_ac_sp = c->r[13];
             g_ac_thread = sched_current_id();
             g_ac_window = 1;
-            {   // test20: a new first-call window
+            if (0) {   // test20: a new first-call window (test21: off, it found the old area step)
                 if (!g_fn_seen) g_fn_seen = (u8*)malloc((FN_TEXT_HI - FN_TEXT_LO) >> 1);
                 if (g_fn_seen) {
                     memset(g_fn_seen, 0, (FN_TEXT_HI - FN_TEXT_LO) >> 1);
