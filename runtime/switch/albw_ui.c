@@ -115,13 +115,15 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         return;
     }
     if (addr == 0x004EF004u) {   // test21: the scene manager retires the old area (end of the scroll)
-        // Runs 030 to 034: the second top-screen picture after this call comes out with parts of the
+        // Runs 030 to 035: the third top-screen picture after this call comes out with parts of the
         // world missing (replays: draws and order normal, so it is the game's own drawing). The
         // port keeps the previous picture on screen for that one (os/hle_hid_gsp.c). A workaround,
         // not a fix: why the game draws that frame so is not known yet.
         if (after) return;
         extern volatile u32 msr_game_pics, msr_hold_pic;
-        msr_hold_pic = msr_game_pics + 2;
+        // test22: the third picture after it (run035 replays: holding the second showed the repeat
+        // and then the flash right after it; run034's notes were read one picture early)
+        msr_hold_pic = msr_game_pics + 3;
         return;
     }
     if (addr == 0x004EF7ECu) {   // the area change

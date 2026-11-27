@@ -650,7 +650,7 @@ static void gsp_latch_framebuffers(void) {
             // area: the Switch keeps the previous one (the game is told it was shown as usual)
             msr_hold_pic = 0;
             static unsigned held;
-            if (held++ < 100) msr_receipt("flash: held back game picture %u (the second after the old area was retired)", msr_game_pics);
+            if (held++ < 100) msr_receipt("flash: held back game picture %u (the third after the old area was retired)", msr_game_pics);
             continue;   // after the timing above, so the next gap is a normal one
         }
         if (g_async) job_push(&j); else latch_renderer(&j);
