@@ -7,7 +7,7 @@ mkdir -p "$OBJ"
 FLAGS="-O1 -w -fno-strict-aliasing -ffp-contract=off -DMSR_TRACE $PROBE_FLAGS -Iruntime/cpu -Iruntime/os -Iruntime/gpu"
 # PROBE_FLAGS=-DMSR_WATCH: log the call stacks that write PICA draw commands (runtime/probe/watch.c);
 # it changes msr_cpu.h, so every generated unit rebuilds (use its own object folder)
-RT="runtime/cpu/dispatch.c runtime/os/log.c runtime/os/mem.c runtime/os/svc.c runtime/os/kernel.c runtime/os/boot.c
+RT="runtime/cpu/dispatch.c runtime/cpu/native.c runtime/os/log.c runtime/os/mem.c runtime/os/svc.c runtime/os/kernel.c runtime/os/boot.c
 runtime/os/hle_apt.c runtime/os/hle_hid_gsp.c runtime/os/hle_fs_cfg.c runtime/os/sched.c runtime/os/hle_dsp.c
 runtime/os/dsp_audio.c runtime/gpu/pica_cmd.c runtime/gpu/pica_shader.c runtime/gpu/sw_raster.c runtime/gpu/sw_light.c
 runtime/gpu/frame_plan.c runtime/gpu/eye_reuse.c runtime/gpu/capture.c runtime/probe/main_probe.c runtime/probe/watch.c runtime/probe/ui_probe.c"

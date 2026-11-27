@@ -32,8 +32,25 @@ static GuestFn lookup(u32 target) {
     return 0;
 }
 
-void msr_call_indirect(Cpu* c, u32 target) {
+// test18: calls through a register (virtual calls, function pointers: run029's area change made
+// tens of thousands) go through a direct-mapped table of recent targets before the search.
+// Guest code runs one thread at a time (os/sched.c), so the table needs no lock.
+#define IC_SLOTS 65536
+static struct { u32 key; GuestFn f; } g_ic[IC_SLOTS];
+// A target that is not a function entry (a return through a register, bx r3) is kept too, as
+// "none", so those returns skip the search as well.
+static void ic_none(Cpu* __restrict c) { (void)c; }
+static inline GuestFn lookup_fast(u32 target) {
+    u32 i = (target >> 1) & (IC_SLOTS - 1);
+    if (g_ic[i].f && g_ic[i].key == target) return g_ic[i].f == ic_none ? 0 : g_ic[i].f;
     GuestFn f = lookup(target);
+    g_ic[i].f = f ? f : ic_none;
+    g_ic[i].key = target;
+    return f;
+}
+
+void msr_call_indirect(Cpu* c, u32 target) {
+    GuestFn f = lookup_fast(target);
     if (!f) {
         msr_receipt("fatal: call to %08X, not a known function (from lr %08X)", target, c->r[14]);
         msr_fatal(c, "unknown call target");
@@ -42,7 +59,7 @@ void msr_call_indirect(Cpu* c, u32 target) {
 }
 
 void msr_jump_indirect(Cpu* c, u32 target) {
-    GuestFn f = lookup(target);
+    GuestFn f = lookup_fast(target);
     if (f) { f(c); return; }        // a tail call through a register
     c->pc = target;                  // otherwise a return through a register (bx r3 and the like)
 }

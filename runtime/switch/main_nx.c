@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test17"
+#define MSR_VERSION "0.0.1 test18"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -295,6 +295,67 @@ int msr_hitch_shot(const char* tag) {   // 1: both pictures will be taken
 }
 static u64 g_present_acquire_ns, g_present_fence_ns;   // switch-test5: present() split per report
 static u64 g_audio_gap_max_ns;
+// ---- test18: the replay ---------------------------------------------------------------------
+// On a test run (the debug file), every Switch output frame is also kept at 640x360 in a ring of
+// the last 120 (2 seconds at 60). A left stick click saves the ring to replay_NNN.bin in the run's
+// folder (tools/replay/albw_replay.py turns it into pictures). The game stops for a few seconds
+// while it saves. Up to 10 per run.
+#define RP_W 640
+#define RP_H 360
+#define RP_N 120
+#define RP_FRAME (RP_W * RP_H * 4)
+static DkMemBlock g_rp_mem, g_rp_img_mem;
+static DkImage g_rp_img;
+static int g_rp_state;   // 0 not set up yet, 1 recording, -1 off (no debug file, or no memory)
+static u32 g_rp_head, g_rp_count, g_rp_saved;
+static volatile int g_rp_save;
+static struct { u64 t_ns; u32 game_pics, bottom_pics, present_no, cpu_mhz; } g_rp_meta[RP_N];
+static u32 g_present_no;
+static void rp_setup(void) {
+    g_rp_state = -1;
+    if (!g_debug) return;
+    DkImageLayoutMaker lm;
+    DkImageLayout rl;
+    dkImageLayoutMakerDefaults(&lm, g_dev);
+    lm.flags = DkImageFlags_Usage2DEngine;
+    lm.format = DkImageFormat_RGBA8_Unorm;
+    lm.dimensions[0] = RP_W;
+    lm.dimensions[1] = RP_H;
+    dkImageLayoutInitialize(&rl, &lm);
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_dev, ((u32)dkImageLayoutGetSize(&rl) + 0xFFFF) & ~0xFFFFu);
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    g_rp_img_mem = dkMemBlockCreate(&mm);
+    dkMemBlockMakerDefaults(&mm, g_dev, ((u32)RP_FRAME * RP_N + 0xFFFF) & ~0xFFFFu);
+    mm.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached;
+    g_rp_mem = dkMemBlockCreate(&mm);
+    if (!g_rp_img_mem || !g_rp_mem) { msr_receipt("replay: no memory for the 2 second ring: off"); return; }
+    dkImageInitialize(&g_rp_img, &rl, g_rp_img_mem, 0);
+    g_rp_state = 1;
+    msr_receipt("replay: recording the last 2 seconds (left stick click saves them)");
+}
+static void rp_write(void) {   // after the frame's fence: every slot in the ring is finished
+    char path[300];
+    snprintf(path, sizeof path, "%s/replay_%03u.bin", g_run_dir, ++g_rp_saved);
+    u64 t0 = armTicksToNs(armGetSystemTick());
+    FILE* f = fopen(path, "wb");
+    if (!f) { msr_receipt("replay: could not open %s", path); return; }
+    u8* px = (u8*)dkMemBlockGetCpuAddr(g_rp_mem);
+    armDCacheFlush(px, (size_t)RP_FRAME * RP_N);
+    u32 hdr[6] = {0x4C504552u /* "REPL" */, 1, RP_W, RP_H, g_rp_count, 0 /* rows bottom to top */};
+    fwrite(hdr, sizeof hdr, 1, f);
+    u32 first = (g_rp_head + RP_N - g_rp_count) % RP_N;
+    for (u32 k = 0; k < g_rp_count; k++) {
+        u32 i = (first + k) % RP_N;
+        fwrite(&g_rp_meta[i], sizeof g_rp_meta[i], 1, f);
+        fwrite(px + (size_t)i * RP_FRAME, RP_FRAME, 1, f);
+    }
+    fclose(f);
+    msr_receipt("replay: saved replay_%03u.bin (%u frames, game pictures %u to %u) in %.1f s", g_rp_saved, g_rp_count,
+                g_rp_meta[first].game_pics, g_rp_meta[(first + g_rp_count - 1) % RP_N].game_pics,
+                (armTicksToNs(armGetSystemTick()) - t0) / 1e9);
+}
+
 static void present(void) {
     if (g_gpu_render) dkr_frame_end();
     // only convert the screens when the game showed a new picture on one of them; the menu (open,
@@ -439,6 +500,25 @@ static void present(void) {
         dkCmdBufCopyImageToBuffer(g_cmd, &fbv, &orr, &ob, 0);
         g_out_shot = 2;
     }
+    if (!g_rp_state) rp_setup();
+    if (g_rp_state == 1) {   // test18: this frame, smaller, into the replay ring
+        DkImageView rv;
+        dkImageViewDefaults(&rv, &g_rp_img);
+        DkImageRect fs = {0, 0, 0, FB_W, FB_H, 1}, rs = {0, 0, 0, RP_W, RP_H, 1};
+        dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+        dkCmdBufBlitImage(g_cmd, &fbv, &fs, &rv, &rs, DkBlitFlag_FilterLinear, 0);
+        dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+        DkCopyBuf rb = {dkMemBlockGetGpuAddr(g_rp_mem) + (u64)g_rp_head * RP_FRAME, 0, 0};
+        dkCmdBufCopyImageToBuffer(g_cmd, &rv, &rs, &rb, 0);
+        u32 mhz = 0;
+        { extern u32 msr_cpu_mhz_now(void) __attribute__((weak)); if (msr_cpu_mhz_now) mhz = msr_cpu_mhz_now(); }
+        g_rp_meta[g_rp_head].t_ns = armTicksToNs(armGetSystemTick());
+        g_rp_meta[g_rp_head].game_pics = msr_fb[0].swaps;
+        g_rp_meta[g_rp_head].bottom_pics = msr_fb[1].swaps;
+        g_rp_meta[g_rp_head].present_no = g_present_no;
+        g_rp_meta[g_rp_head].cpu_mhz = mhz;
+    }
+    g_present_no++;
     // Submit and present, then wait for this list alone, outside the queue lock: waiting for the
     // whole queue under the lock made the game thread stop until the GPU was idle (test 6c).
     DkFence done;
@@ -453,6 +533,11 @@ static void present(void) {
     dkFenceWait(&done, -1);
     { u64 dw = armTicksToNs(armGetSystemTick()) - pf0; g_present_fence_ns += dw; led_add(LED_PRESENT_WAIT_NS, dw); }
     dkCmdBufClear(g_cmd);
+    if (g_rp_state == 1) {   // test18: that ring slot is done
+        g_rp_head = (g_rp_head + 1) % RP_N;
+        if (g_rp_count < RP_N) g_rp_count++;
+        if (g_rp_save) { g_rp_save = 0; if (g_rp_saved < 10) rp_write(); else msr_receipt("replay: 10 saved this run already"); }
+    }
     if (g_out_shot == 2) {   // rows bottom to top there (the output is shown upside down)
         // test16: g_out_shot stays 2 until the save and the hand-off below are done, so a hitch
         // request from the game thread cannot rename a picture that is being saved
@@ -723,6 +808,19 @@ static void input_poll(void) {
         if ((int)ts.touches[0].x >= br.x && (int)ts.touches[0].y >= br.y && x < 320 && y < 240) {
             msr_touch_down = 1; msr_touch_x = (u16)x; msr_touch_y = (u16)y;
         }
+    }
+    {   // test18: the left stick clicked alone (let go without the right one pressed at any point,
+        // and not set as a 3DS button in the menu): save the replay (the last 2 seconds)
+        static int down, spoiled;
+        u64 held = padGetButtons(&g_pad);
+        int l = !!(held & HidNpadButton_StickL);
+        if (l) { if (!down) spoiled = 0; if (held & HidNpadButton_StickR) spoiled = 1; }
+        int port_menu_bound(u64 b);
+        if (!l && down && !spoiled && !port_menu_bound(HidNpadButton_StickL) && g_rp_state == 1 && !g_rp_save) {
+            g_rp_save = 1;
+            msr_receipt("replay: left stick clicked at %.1f s", (msr_now_ns() - g_start_ns) / 1e9);
+        }
+        down = l;
     }
     {   // both sticks pressed in: a picture of the Switch output now
         static int was;

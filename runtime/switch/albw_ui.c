@@ -46,7 +46,9 @@ static u32 g_ui_frame;   // 3DS frames counted by albw_ui_tick
 // The game's area change (004EF7EC, entered on every overworld edge crossing) and the rest of
 // that frame: how long, on which thread, and which game functions were called how often (the
 // generated code marks each function's entry, MSR_FN_PROF in cpu/msr_cpu.h).
-volatile int msr_prof_on;
+volatile int msr_prof_on;   // test18: never set (the call counts did their job in run029); kept for the build flag
+static int g_ac_window;     // an area change window is open (its receipt goes out at the next picture)
+static u32 g_burst_until;   // test18: the ui frame the CPU boost for an area change ends
 #define PROF_SLOTS 16384
 static struct { u32 a, n; } g_prof[PROF_SLOTS];
 static u32 g_prof_used, g_prof_lost;
@@ -92,8 +94,13 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
     if (addr == 0x004EF7ECu) {   // the area change
         if (!after) {
             if (g_ac_t0) return;   // already inside one (nested or another thread): time the outer one
-            if (!msr_prof_on && g_ac_windows >= 60) return;   // the receipt has had its 60
-            if (!msr_prof_on) {   // a new window: clear the counts
+            {   // test18: the CPU at 1785 MHz for about a second (the change and the scroll after it)
+                void port_menu_cpu_burst(int on);
+                if (!g_burst_until) port_menu_cpu_burst(1);
+                g_burst_until = g_ui_frame + 60;
+            }
+            if (!g_ac_window && g_ac_windows >= 60) return;   // the receipt has had its 60
+            if (!g_ac_window) {   // a new window: clear the counts
                 g_ac_windows++; g_ac_frames = 0; g_ac_unmatched = 0;
                 g_ac_win0 = now_ns(); g_ac_ns = 0; g_ac_count = 0;
                 memset(g_prof, 0, sizeof g_prof);
@@ -103,7 +110,7 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
             }
             g_ac_t0 = now_ns(); g_ac_sp = c->r[13];
             g_ac_thread = sched_current_id();
-            msr_prof_on = 1;
+            g_ac_window = 1;
             return;
         }
         if (!g_ac_t0) return;
@@ -145,7 +152,7 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         snprintf(g_lay[slot].name, sizeof g_lay[slot].name, "%s", name);
         static int logged;
         if (logged < 200) { logged++; msr_receipt("ui: the game set up layout %s", name[0] ? name : "(no name)"); }
-        if (msr_prof_on) {   // test17: set up inside an area change window
+        if (g_ac_window) {   // test17: set up inside an area change window
             g_ac_layouts++;
             size_t L = strlen(g_ac_lay_names);
             if (L + strlen(name) + 3 < sizeof g_ac_lay_names) snprintf(g_ac_lay_names + L, sizeof g_ac_lay_names - L, "%s%s", L ? ", " : "", name);
@@ -169,11 +176,11 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
 // test17: called at each new top-screen picture (os/hle_hid_gsp.c): an area change window ends
 // with the frame it happened in, and its receipt goes out.
 void albw_prof_frame_end(unsigned long long gap_ns) {
-    if (!msr_prof_on) return;
+    if (!g_ac_window) return;
     if (g_ac_t0 && ++g_ac_frames < 30) return;   // the area change is still running (half a second at most)
     int cut = g_ac_t0 != 0;
     if (cut) { g_ac_ns += now_ns() - g_ac_t0; g_ac_t0 = 0; }
-    msr_prof_on = 0;
+    g_ac_window = 0;
     int logged = (int)g_ac_windows;
     unsigned long long d[LED_COUNT];
     for (int k = 0; k < LED_COUNT; k++) d[k] = msr_led[k] - g_ac_led0[k];
@@ -202,6 +209,7 @@ void albw_prof_frame_end(unsigned long long gap_ns) {
         top[at].a = g_prof[i].a; top[at].n = g_prof[i].n;
         while (at > 0 && top[at].n > top[at - 1].n) { u32 ta = top[at].a, tn = top[at].n; top[at] = top[at - 1]; top[at - 1].a = ta; top[at - 1].n = tn; at--; }
     }
+    if (!calls) return;   // test18: no call counts are taken
     char line[1000];
     int o = snprintf(line, sizeof line, "  game calls: %llu to %u functions%s; most called:", calls, g_prof_used, g_prof_lost ? " (some not counted: table full)" : "");
     for (int k = 0; k < nt && o < (int)sizeof line - 24; k++) o += snprintf(line + o, sizeof line - o, " %08X x%u", top[k].a, top[k].n);
@@ -373,9 +381,25 @@ static int in_use(int k) {
 }
 // the bottom screen's own layouts (names end in B; Cm_ ones are system bits: HOME, skip), and the
 // field map's, which the game names without the B (run027: the map's zoom, Maiamai and world switch)
-static int cand(const char* nm) {
+static int is_map(const char* nm) {
     static const char* k_map[] = {"Gm_FieldMap", "Gm_PinMenuWindow", "Gm_WarpChoices", "Gm_AreaMapArrow", "Gm_Pin", "Gm_PinSticked", "Gm_KMapLight", "Gm_KMapDark"};
     for (unsigned j = 0; j < sizeof k_map / sizeof k_map[0]; j++) if (!strcmp(nm, k_map[j])) return 1;
+    return 0;
+}
+// test18: the map's layouts skip the in-use check only while the field map itself is shown (its
+// root pane visible with alpha), so they add nothing when another page is up
+static int map_shown(void) {
+    for (int k = 0; k < g_nlay; k++) {
+        if (strcmp(g_lay[k].name, "Gm_FieldMap")) continue;
+        u32 lay = rd(g_lay[k].holder);
+        if (lay != g_lay[k].layout || !ok(lay, 0x20)) continue;
+        u32 root = rd(lay + 0x10);
+        if (ok(root, 0x98) && (rd8(root + 0x44) & 1) && rd8(root + 0x46)) return 1;
+    }
+    return 0;
+}
+static int cand(const char* nm) {
+    if (is_map(nm)) return 1;
     size_t L = strlen(nm);
     return L >= 2 && nm[L - 1] == 'B' && strncmp(nm, "Cm_", 3);
 }
@@ -391,12 +415,13 @@ static void build_targets(void) {
     int any_calc = 0;
     for (int k = 0; k < g_nlay; k++) if (cand(g_lay[k].name) && in_use(k)) any_calc = 1;
     char skipped[200]; skipped[0] = 0;
+    int map_ok = map_shown();
     for (int k = 0; k < g_nlay; k++) {
         const char* nm = g_lay[k].name;
         if (!cand(nm)) continue;
         u32 lay = rd(g_lay[k].holder);
         if (lay != g_lay[k].layout || !ok(lay, 0x20) || !is_code(rd32(lay))) continue;   // gone
-        if (any_calc && !in_use(k)) {
+        if (any_calc && !in_use(k) && !(is_map(nm) && map_ok)) {   // test18: the map's own (run029 left them out while the page was up)
             size_t L = strlen(skipped);
             if (L + strlen(nm) + 3 < sizeof skipped) snprintf(skipped + L, sizeof skipped - L, "%s%s", L ? ", " : "", nm);
             continue;
@@ -425,6 +450,11 @@ static void build_targets(void) {
 // Once per 3DS frame, on the game's side (between its threads).
 void albw_ui_tick(void) {
     g_ui_frame++;
+    if (g_burst_until && g_ui_frame >= g_burst_until) {   // test18: the area change boost is over
+        void port_menu_cpu_burst(int on);
+        port_menu_cpu_burst(0);
+        g_burst_until = 0;
+    }
     {   // test17: the frame the bottom screen page opened (in_use)
         static int was;
         if (g_page && !was) g_open_frame = g_ui_frame;

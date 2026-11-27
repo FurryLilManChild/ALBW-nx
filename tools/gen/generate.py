@@ -173,6 +173,11 @@ PATCH_EXPECT = {}
 #   0048D088: the game's task setup (r0 the task; its update node at +0x6C): the port finds the
 #             game's TaskMainGame by name and pauses it while the bottom screen page is up
 FN_HOOKS = {0x001673D0, 0x0048D088, 0x0040430C, 0x004EF7EC}   # layout setup, task setup, layout CalculateMtx, area change
+# test18: game library functions run as the Switch's own code instead (runtime/cpu/native.c).
+# Each was read in the game's code first and matches the C function exactly in what callers see:
+#   0010FBAC strcmp: compares unsigned bytes up to the first difference or zero; r0 = the sign of
+#            the difference (run029: called about 70,000 times in every area change)
+FN_NATIVE = {0x0010FBAC: 'msr_native_strcmp'}
 import os as _os
 if _os.environ.get('MSR_EXTRA_HOOKS'):   # probe runs: more functions to watch (hex, comma separated)
     FN_HOOKS |= {int(x, 16) for x in _os.environ['MSR_EXTRA_HOOKS'].split(',')}
@@ -226,6 +231,14 @@ def gen_function(prog, fn, stats, problems):
                 out += ['  ' + l for l in e.out]
                 stats['fall_off'] += 1
     out.append('}')
+    if fn.addr in FN_NATIVE:
+        name = fname(fn.addr)
+        out[0] = out[0].replace(name + '(', name + '_game(', 1)
+        out[0] = 'static __attribute__((unused)) ' + out[0]
+        out += ['void %s(Cpu* __restrict c);' % FN_NATIVE[fn.addr],
+                'void %s(Cpu* __restrict c) { %s(c); }' % (name, FN_NATIVE[fn.addr])]
+        stats['native'] = stats.get('native', 0) + 1
+        return out
     if fn.addr in FN_HOOKS:
         name = fname(fn.addr)
         out[0] = out[0].replace(name + '(', name + '_body(', 1)

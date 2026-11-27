@@ -97,7 +97,26 @@ void port_menu_clocks_refresh(void) {
     if (g_set.gpu) { clkrstGetClockRate(&g_gpu, &now); if (now != k_gpu_hz[g_set.gpu]) clkrstSetClockRate(&g_gpu, k_gpu_hz[g_set.gpu]); }
     if (g_set.clock == CLOCK_BOOST) { clkrstGetClockRate(&g_cpu, &now); if (now != 1785000000u) clkrstSetClockRate(&g_cpu, 1785000000u); }
 }
+// test18: the CPU at 1785 MHz for a moment (the game's area change, switch/albw_ui.c), then back to
+// the menu's choice. Nothing changes when the menu already has it at Boost.
+static int g_burst_on, g_clocks_restored;
+// test18: a 3DS button is on this Switch button (the replay leaves the left stick click alone then)
+int port_menu_bound(u64 b) { for (int k = 0; k < NBIND; k++) if (g_set.bind[k] == b) return 1; return 0; }
+u32 msr_cpu_mhz_now(void) { return (g_set.clock == CLOCK_BOOST || g_burst_on) ? 1785 : 1020; }   // the replay's frame notes
+void port_menu_cpu_burst(int on) {
+    if (!on) g_burst_on = 0;
+    if (g_clocks_restored || g_set.clock == CLOCK_BOOST || g_clk_ok != 1) return;   // the port is exiting, or Boost is chosen, or no clock access
+    g_burst_on = on;
+    clkrstSetClockRate(&g_cpu, on ? 1785000000u : (g_cpu_orig ? g_cpu_orig : 1020000000u));
+    static int logged;
+    if (on && logged++ < 3) {
+        u32 now = 0;
+        clkrstGetClockRate(&g_cpu, &now);
+        msr_receipt("clock: area change boost on (CPU reads back %u MHz)", now / 1000000);
+    }
+}
 void port_menu_clocks_restore(void) {
+    g_clocks_restored = 1;   // test18: no area change boost after this
     if (g_clk_ok != 1) return;
     if (g_cpu_orig) clkrstSetClockRate(&g_cpu, g_cpu_orig);
     if (g_gpu_orig) clkrstSetClockRate(&g_gpu, g_gpu_orig);
@@ -115,6 +134,7 @@ static void save(void) {
 
 void port_menu_init(const char* settings_path) {
     snprintf(g_path, sizeof g_path, "%s", settings_path);
+    clk_open();   // test18: on the main thread now; the game thread's area change boost only uses it
     g_set.layout = LAYOUT_BIG_SMALL;
     g_set.clock = CLOCK_STOCK;
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
