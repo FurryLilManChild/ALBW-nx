@@ -44,13 +44,21 @@ def load(src):
                         kind, run, dr, a, b = struct.unpack_from('<BBHII', raw, 72 + 12 * k)
                         ev.append((chr(kind), run, dr, a, b))
                     recs[pic] = (shown, draws, skip, lists, tr, fills, dmas, nev, ev)
-    return w, h, frames, recs
+        fnew = {}
+        fh = f.read(12)   # test20: first calls after the area change, by the game's picture count
+        if len(fh) == 12:
+            m, cnt, size = struct.unpack('<3I', fh)
+            if m == 0x57454E46:
+                for _ in range(cnt):
+                    pic, addr = struct.unpack('<2I', f.read(8))
+                    fnew.setdefault(pic, []).append(addr)
+    return w, h, frames, recs, fnew
 
 
 def main():
     src, out = sys.argv[1], sys.argv[2]
     os.makedirs(out, exist_ok=True)
-    w, h, frames, recs = load(src)
+    w, h, frames, recs, fnew = load(src)
     small = []
     for k, (meta, px) in enumerate(frames):
         im = Image.frombytes('RGBA', (w, h), px).transpose(Image.FLIP_TOP_BOTTOM).convert('RGB')
@@ -80,10 +88,13 @@ def main():
                          (top, shown, draws, (', left out: ' + left) if left else '', lists, tr, fills, dmas))
             lines.append('      order: ' + ' '.join('%s%s@%d(%08X>%08X)' % (e[0], '' if e[1] else '*', e[2], e[3], e[4]) for e in ev) +
                          (' ...' if nev > 24 else ''))
+        fn = fnew.get(top - 1)   # called while the game built the picture after picture top-1
+        if fn:
+            lines.append('      first calls since the area change (%d): %s%s' % (len(fn), ' '.join('%08X' % x for x in fn[:40]), ' ...' if len(fn) > 40 else ''))
         prev, last_top = t, top
     with open(os.path.join(out, 'frames.txt'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
-    print('%d frames, %d picture records -> %s; odd frames: %s' % (len(frames), len(recs), out, sorted(odd)))
+    print('%d frames, %d picture records, first calls in %d pictures -> %s; odd frames: %s' % (len(frames), len(recs), len(fnew), out, sorted(odd)))
 
 
 if __name__ == '__main__':

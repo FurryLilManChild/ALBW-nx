@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test19"
+#define MSR_VERSION "0.0.1 test20"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -365,6 +365,15 @@ static void rp_write(void) {   // after the frame's fence: every slot in the rin
         u32 fh[3] = {0x43455246u /* "FREC" */, nrec, rsz};
         fwrite(fh, sizeof fh, 1, f);
         fwrite(recs, rsz, nrec, f);
+    }
+    {   // test20: the game functions called for the first time after the last area change, by picture
+        unsigned albw_fn_new(u32 first, u32 last, void* out, unsigned cap) __attribute__((weak));
+        static u32 fnew[2 * 8192];
+        u32 f0 = (g_rp_head + RP_N - g_rp_count) % RP_N;
+        u32 p0 = g_rp_meta[f0].game_pics, p1 = g_rp_meta[(f0 + g_rp_count - 1) % RP_N].game_pics + 4;
+        u32 fh[3] = {0x57454E46u /* "FNEW" */, albw_fn_new ? albw_fn_new(p0 > 8 ? p0 - 8 : 0, p1, fnew, 8192) : 0, 8};
+        fwrite(fh, sizeof fh, 1, f);
+        fwrite(fnew, 8, fh[1], f);
     }
     fclose(f);
     msr_receipt("replay: saved replay_%03u.bin (%u frames, game pictures %u to %u) in %.1f s", g_rp_saved, g_rp_count,

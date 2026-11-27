@@ -460,6 +460,7 @@ unsigned msr_frame_records(u32 first, u32 last, void* out, unsigned cap) {
 }
 unsigned msr_frame_record_size(void) { return (unsigned)sizeof(FrameRec); }
 
+volatile u32 msr_game_pics;   // test20 (switch/albw_ui.c first calls)
 static void latch_renderer(const GxJob* j);
 static void job_run(const GxJob* j) {
     if (j->kind == JOB_GX) {
@@ -626,6 +627,7 @@ static void gsp_latch_framebuffers(void) {
                 j.nout = n;
             }
         }
+        if (screen == 0) msr_game_pics++;   // test20: the game's top-screen pictures, counted on its side
         if (screen == 0) {   // the time between the game's top-screen pictures (speed report)
             static unsigned long long last;
             extern volatile int sched_resumed;

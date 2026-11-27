@@ -52,7 +52,30 @@ static u32 g_burst_until;   // test18: the ui frame the CPU boost for an area ch
 #define PROF_SLOTS 16384
 static struct { u32 a, n; } g_prof[PROF_SLOTS];
 static u32 g_prof_used, g_prof_lost;
+// test20: first calls after an area change. From the change for 90 frames (1.5 s), every game
+// function's first call in that time is noted with the game picture it came in (os/hle_hid_gsp.c
+// msr_game_pics); a replay saves the notes of its 2 seconds, so the flash frame (about 620 ms
+// after the change, runs 030 to 033) shows what the game did for the first time in it. One byte
+// per possible function start (the generated code marks every function's entry, cpu/msr_cpu.h).
+#define FN_TEXT_LO 0x00100000u
+#define FN_TEXT_HI 0x00693000u
+static u8* g_fn_seen;
+typedef struct { u32 pic, addr; } FnNew;
+#define FN_NEW_MAX 16384
+static FnNew g_fn_new[FN_NEW_MAX];
+static volatile u32 g_fn_new_n;
+static u32 g_fn_window_left;   // frames left in the window (albw_ui_tick)
+extern volatile u32 msr_game_pics;
 void msr_prof_hit(u32 a) {
+    if (a >= FN_TEXT_LO && a < FN_TEXT_HI && g_fn_seen) {
+        u32 i = (a - FN_TEXT_LO) >> 1;
+        if (!g_fn_seen[i]) {
+            g_fn_seen[i] = 1;
+            u32 n = g_fn_new_n;
+            if (n < FN_NEW_MAX) { g_fn_new[n].pic = msr_game_pics; g_fn_new[n].addr = a; g_fn_new_n = n + 1; }
+        }
+        return;
+    }
     u32 h = ((a >> 2) * 2654435761u) >> 18;
     for (int k = 0; k < 16; k++) {
         u32 i = (h + k) & (PROF_SLOTS - 1);
@@ -111,6 +134,15 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
             g_ac_t0 = now_ns(); g_ac_sp = c->r[13];
             g_ac_thread = sched_current_id();
             g_ac_window = 1;
+            {   // test20: a new first-call window
+                if (!g_fn_seen) g_fn_seen = (u8*)malloc((FN_TEXT_HI - FN_TEXT_LO) >> 1);
+                if (g_fn_seen) {
+                    memset(g_fn_seen, 0, (FN_TEXT_HI - FN_TEXT_LO) >> 1);
+                    g_fn_new_n = 0;
+                    g_fn_window_left = 90;
+                    msr_prof_on = 1;
+                }
+            }
             return;
         }
         if (!g_ac_t0) return;
@@ -175,6 +207,13 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
 
 // test17: called at each new top-screen picture (os/hle_hid_gsp.c): an area change window ends
 // with the frame it happened in, and its receipt goes out.
+// test20: the first calls noted for pictures first..last (main thread, at a replay save)
+unsigned albw_fn_new(u32 first, u32 last, void* out, unsigned cap) {
+    unsigned n = 0, total = g_fn_new_n;
+    FnNew* o = (FnNew*)out;
+    for (unsigned k = 0; k < total && n < cap; k++) if (g_fn_new[k].pic >= first && g_fn_new[k].pic <= last) o[n++] = g_fn_new[k];
+    return n;
+}
 void albw_prof_frame_end(unsigned long long gap_ns) {
     if (!g_ac_window) return;
     if (g_ac_t0 && ++g_ac_frames < 30) return;   // the area change is still running (half a second at most)
@@ -450,6 +489,7 @@ static void build_targets(void) {
 // Once per 3DS frame, on the game's side (between its threads).
 void albw_ui_tick(void) {
     g_ui_frame++;
+    if (g_fn_window_left && !--g_fn_window_left) msr_prof_on = 0;   // test20: the first-call window is over
     if (g_burst_until && g_ui_frame >= g_burst_until) {   // test18: the area change boost is over
         void port_menu_cpu_burst(int on);
         port_menu_cpu_burst(0);
