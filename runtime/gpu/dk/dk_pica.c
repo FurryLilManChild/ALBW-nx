@@ -1351,14 +1351,19 @@ static int tex_reads_target(const u32* r, DkImage* const* tex, Surf* cs, Surf* d
     }
     return 0;
 }
+// test19: draws left out, by reason (os/hle_hid_gsp.c frame records): 0 geometry shader, 1 no
+// vertices, 2 no render target address or size, 3 no colour surface, 4 no index data, 5 too many
+// vertices, 6 shader still compiling; 7 drawn on the CPU instead, 8 skipped by the frame plan
+// (gpu/pica_cmd.c)
+volatile unsigned msr_draw_skip[10];
 static int dk_draw(int indexed) {
     u32* r = g_pica.reg;
-    if ((r[0x229] & 3) == 2) return 1;   // geometry shader draws: not yet (none seen in this game)
+    if ((r[0x229] & 3) == 2) { msr_draw_skip[0]++; return 1; }   // geometry shader draws: not yet (none seen in this game)
     u32 n = r[0x228];
-    if (!n) return 1;
+    if (!n) { msr_draw_skip[1]++; return 1; }
     u32 W = r[0x11E] & 0x7FF, H = ((r[0x11E] >> 12) & 0x3FF) + 1;
     u32 cva = pica_vaddr(r[0x11D] << 3), dva = r[0x11C] ? pica_vaddr(r[0x11C] << 3) : 0;
-    if (!cva || !W || !H) return 1;
+    if (!cva || !W || !H) { msr_draw_skip[2]++; return 1; }
     if (g_scale_req != g_scale) {   // the scaler changed: every render target starts over at the new size
         surf_reset_all();
         g_scale = g_scale_req;
@@ -1400,7 +1405,7 @@ static int dk_draw(int indexed) {
         unsigned f0 = g_flushes;
         cs = surf_get(cva, W, H, (r[0x117] >> 16) & 7, 0);
         ds = dva ? surf_get(dva, W, H, r[0x116] & 3, 1) : 0;
-        if (!cs) return 1;
+        if (!cs) { msr_draw_skip[3]++; return 1; }
         if (ds && ds->scaled != cs->scaled) ds = 0;   // sizes must match (a depth buffer outside VRAM with a scaled target)
         if (cs->cpu_dirty) surf_upload(cs);
         if (ds && ds->cpu_dirty) surf_upload(ds);
@@ -1423,7 +1428,7 @@ static int dk_draw(int indexed) {
     int wide = (ib >> 31) & 1;
     if (indexed) {
         idx = pica_ptr(base + (ib & 0x0FFFFFFF));
-        if (!idx) return 1;
+        if (!idx) { msr_draw_skip[4]++; return 1; }
         lo = 0xFFFFFFFF; hi = 0;
         for (u32 i = 0; i < n; i++) {
             u32 v;
@@ -1433,7 +1438,7 @@ static int dk_draw(int indexed) {
         }
     }
     u32 count = hi - lo + 1;
-    if (count > 65536) return 1;
+    if (count > 65536) { msr_draw_skip[5]++; return 1; }
     // the game's vertex bytes go to the GPU as they are; the vertex shader decodes them
     static PicaAttrSrc vsrc[16];
     static PicaLoaderCopy vcp[12];
@@ -1660,7 +1665,7 @@ static int dk_draw(int indexed) {
     }
     XEnt* e = xe && g_xlate_mode == 1 ? xe : &built;
     if (e == &built) {
-        if (!xc_build(e, r, cs, ds, W, H, gt)) return 1;   // its fragment shader is still compiling: this draw sits out
+        if (!xc_build(e, r, cs, ds, W, H, gt)) { msr_draw_skip[6]++; return 1; }   // its fragment shader is still compiling: this draw sits out
         if (g_xlate_mode) {
             if (xe && g_xlate_mode == 2 && (xe->sh[0] != e->sh[0] || xe->sh[1] != e->sh[1] || xe->ez != e->ez || xe->state_hash != e->state_hash)) {
                 g_x_bad++;

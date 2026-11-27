@@ -648,7 +648,7 @@ static void draw_inner(int indexed) {
     if (n > MAX_DRAW) n = MAX_DRAW;
     g_pica.draws++;
     { extern int eye_draw_kind; eye_draw_kind = indexed ? 1 : 0; }
-    if (!pica_plan_draw(n)) return;   // feeds no shown screen this frame
+    if (!pica_plan_draw(n)) { extern volatile unsigned msr_draw_skip[10]; msr_draw_skip[8]++; return; }   // feeds no shown screen this frame
     rt_stats();
     if (pica_vs_dump_path) pica_vs_key();
     if (pica_fs_dump_path) pica_fs_key();
@@ -667,6 +667,7 @@ static void draw_inner(int indexed) {
     if (g_vfc < 0) g_vfc = getenv("MSR_VFETCH_CHECK") ? 1 : 0;
     if (g_vfc) vfetch_check(indexed);
     if (pica_draw_hook && pica_draw_hook(indexed)) { g_pica.vertices += n; if (indexed) g_pica.draws_indexed++; return; }
+    { extern volatile unsigned msr_draw_skip[10]; msr_draw_skip[7]++; }   // test19: drawn on the CPU instead (frame records)
     if (indexed) g_pica.draws_indexed++;
     g_pica.vertices += n;
     if ((r[0x229] & 3) == 2) g_pica.gs_draws++;

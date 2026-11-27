@@ -226,7 +226,9 @@ static void hitch_ledger(unsigned long long now, unsigned long long gap) {
         int msr_hitch_shot(const char* tag) __attribute__((weak));
         int albw_ui_gameplay(void) __attribute__((weak));
         // test17: pictures only once play has started (run028 spent all six on loading screens)
-        if (msr_hitch_shot && shots < 6 && albw_ui_gameplay && albw_ui_gameplay()) {
+        // test19: no more pictures of slow frames: saving them stalled the screen (run030's first
+        // replay shows two 130 ms freezes from it); the replay covers what they were for
+        if (0 && msr_hitch_shot && shots < 6 && albw_ui_gameplay && albw_ui_gameplay()) {
             char tag[32];
             snprintf(tag, sizeof tag, "hitch%u", shots + 1);
             if (msr_hitch_shot(tag)) {
@@ -314,6 +316,7 @@ static void eye_copy(u32 src, u32 dst, u32 n) {
 static u64 tmix(u64 h, u32 v) { for (int i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFF; h *= 0x100000001B3ull; } return h; }
 
 // One GX command (also replayed from a frame capture by the probe).
+static void fr_event(u8 kind, int run, u32 a, u32 b);   // test19: frame records (below)
 void gx_execute(u32 id, u32* d) {
     { static int set; if (!set) { set = 1; eye_reuse_copier(eye_copy); } }
     if (id < 8) msr_gx_counts[id]++;
@@ -330,10 +333,12 @@ void gx_execute(u32 id, u32* d) {
             if (pica_invalidate_hook) pica_invalidate_hook(d[1], d[2]);
         }
         msr_log("gx: dma %08X -> %08X size %X", d[0], d[1], d[2]);
+        fr_event('D', 1, d[0], d[1]);
         gsp_interrupt(IRQ_DMA);
         break;
     case 0x01:  // ProcessCommandList(address, size, flags)
         msr_log("gx: command list %08X size %X", d[0], d[1]);
+        fr_event('L', 1, d[0], d[1]);
         pica_run_list(d[0], d[1]);
         gsp_interrupt(IRQ_P3D);
         break;
@@ -342,6 +347,7 @@ void gx_execute(u32 id, u32* d) {
         for (int b = 0; b < 2; b++) {
             u32 start = d[b * 3], value = d[b * 3 + 1], end = d[b * 3 + 2];
             if (!start || end <= start) continue;
+            fr_event('F', 1, start, end);
             { u32 ww[2] = {start, end};
               int run = fp_op(FP_FILL, ((u64)start << 32) ^ end, 0, 0, ww, 1, 1);
               eye_written(start, end, run ? tmix(tmix(tmix(0xF111u, value), (d[6] >> (16 * b + 8)) & 3), end - start) : 0);
@@ -371,6 +377,7 @@ void gx_execute(u32 id, u32* d) {
             int run = fp_op(FP_TRANSFER, ((u64)d[0] << 32) ^ d[1] ^ ((u64)d[4] << 16), rr, 1, ww, 1, 1);
             if (run) eye_before_read(rr[0], rr[1]);
             eye_written(ww[0], ww[1], run ? tmix(tmix(tmix(tmix(eye_token_of(rr[0], rr[1]), d[2]), d[3]), d[4]), 3) : 0);
+            fr_event('T', run, d[0], d[1]);
             if (!run) { gsp_interrupt(IRQ_PPF); break; }
         }
         if (pica_gx_hook && pica_gx_hook(3, d)) { gsp_interrupt(IRQ_PPF); break; }
@@ -403,6 +410,55 @@ void gx_execute(u32 id, u32* d) {
         msr_log("gx: unknown command %02X", id);
     }
 }
+
+// ---- test19: frame records ------------------------------------------------------------------
+// What the graphics thread did for each top-screen picture the game showed, in order: the draws the
+// game sent, the draws the renderer left out (by reason, dk_pica.c msr_draw_skip), and each
+// command list, display transfer, fill and DMA with how many draws came before it. Kept for the last
+// 256 pictures; a replay (switch/main_nx.c) saves the ones of its 2 seconds.
+volatile unsigned msr_draw_skip[10] __attribute__((weak));
+typedef struct { u8 kind, run; u16 draws; u32 a, b; } FrEv;   // kind: 'L' list, 'T' transfer, 'F' fill, 'D' DMA
+typedef struct { u32 pic, shown, draws, skip[10], lists, transfers, fills, dmas, nev; FrEv ev[24]; } FrameRec;
+static FrameRec g_fr[256], g_fr_cur;
+static unsigned long long g_fr_draws0;
+static unsigned g_fr_skip0[10];
+static void fr_event(u8 kind, int run, u32 a, u32 b) {
+    if (kind == 'L') g_fr_cur.lists++; else if (kind == 'T') g_fr_cur.transfers++; else if (kind == 'F') g_fr_cur.fills++; else g_fr_cur.dmas++;
+    if (g_fr_cur.nev >= 24) return;
+    FrEv* e = &g_fr_cur.ev[g_fr_cur.nev++];
+    e->kind = kind; e->run = (u8)run; e->a = a; e->b = b;
+    unsigned long long dn = msr_led[LED_DRAWS] - g_fr_draws0;
+    e->draws = (u16)(dn > 65535 ? 65535 : dn);
+}
+static void fr_close(u32 pic, u32 shown) {   // at the latch of a top-screen picture
+    unsigned long long dn = msr_led[LED_DRAWS];
+    g_fr_cur.pic = pic; g_fr_cur.shown = shown;
+    g_fr_cur.draws = (u32)(dn - g_fr_draws0);
+    for (int k = 0; k < 10; k++) { unsigned v = msr_draw_skip[k]; g_fr_cur.skip[k] = v - g_fr_skip0[k]; g_fr_skip0[k] = v; }
+    FrameRec* slot = &g_fr[pic & 255];
+    __atomic_store_n(&slot->pic, 0, __ATOMIC_RELEASE);   // being written (msr_frame_records)
+    g_fr_cur.pic = 0;
+    *slot = g_fr_cur;
+    __atomic_store_n(&slot->pic, pic, __ATOMIC_RELEASE);
+    memset(&g_fr_cur, 0, sizeof g_fr_cur);
+    g_fr_draws0 = dn;
+}
+// The records for pictures first..last, copied out (main thread, at a replay save, before it spends
+// seconds writing the pictures while the ring moves on); returns how many. The newest slot may be
+// in the middle of being written: a copy whose picture number changed during the copy is left out.
+unsigned msr_frame_records(u32 first, u32 last, void* out, unsigned cap) {
+    unsigned n = 0;
+    FrameRec* o = (FrameRec*)out;
+    for (u32 p = first ? first : 1; p <= last && p - first < 256 && n < cap; p++) {
+        FrameRec* s = &g_fr[p & 255];
+        if (__atomic_load_n(&s->pic, __ATOMIC_ACQUIRE) != p) continue;
+        o[n] = *s;
+        if (__atomic_load_n(&s->pic, __ATOMIC_ACQUIRE) != p || o[n].pic != p) continue;
+        n++;
+    }
+    return n;
+}
+unsigned msr_frame_record_size(void) { return (unsigned)sizeof(FrameRec); }
 
 static void latch_renderer(const GxJob* j);
 static void job_run(const GxJob* j) {
@@ -517,6 +573,7 @@ static void latch_renderer(const GxJob* j) {
         msr_log("gsp: screen %d shows %08X (stride %u, format %X)", screen, f->left, f->stride, f->format);
     pica_frame_shown(screen, f->left, f->stride, f->format);
     if (pica_latch_hook) pica_latch_hook(screen);
+    if (screen == 0) fr_close(f->swaps + 1, f->left);   // test19
     __atomic_add_fetch(&f->swaps, 1, __ATOMIC_RELEASE);
     if (screen == 0) {
         msr_capture_latch();

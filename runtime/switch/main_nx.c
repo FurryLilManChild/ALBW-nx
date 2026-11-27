@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.0.1 test18"
+#define MSR_VERSION "0.0.1 test19"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -340,15 +340,31 @@ static void rp_write(void) {   // after the frame's fence: every slot in the rin
     u64 t0 = armTicksToNs(armGetSystemTick());
     FILE* f = fopen(path, "wb");
     if (!f) { msr_receipt("replay: could not open %s", path); return; }
+    // test19: the graphics thread's records of these pictures, copied now (the ring moves on while
+    // the pictures are written)
+    unsigned msr_frame_records(u32 first, u32 last, void* out, unsigned cap);
+    unsigned msr_frame_record_size(void);
+    static u8 recs[400 * 512];
+    unsigned rsz = msr_frame_record_size(), rcap = sizeof recs / (rsz ? rsz : 1), nrec = 0;
+    {
+        u32 f0 = (g_rp_head + RP_N - g_rp_count) % RP_N;
+        u32 p0 = g_rp_meta[f0].game_pics, p1 = g_rp_meta[(f0 + g_rp_count - 1) % RP_N].game_pics + 2;
+        nrec = msr_frame_records(p0 > 4 ? p0 - 4 : 1, p1, recs, rcap);
+    }
     u8* px = (u8*)dkMemBlockGetCpuAddr(g_rp_mem);
     armDCacheFlush(px, (size_t)RP_FRAME * RP_N);
-    u32 hdr[6] = {0x4C504552u /* "REPL" */, 1, RP_W, RP_H, g_rp_count, 0 /* rows bottom to top */};
+    u32 hdr[6] = {0x4C504552u /* "REPL" */, 2, RP_W, RP_H, g_rp_count, 0 /* rows bottom to top */};
     fwrite(hdr, sizeof hdr, 1, f);
     u32 first = (g_rp_head + RP_N - g_rp_count) % RP_N;
     for (u32 k = 0; k < g_rp_count; k++) {
         u32 i = (first + k) % RP_N;
         fwrite(&g_rp_meta[i], sizeof g_rp_meta[i], 1, f);
         fwrite(px + (size_t)i * RP_FRAME, RP_FRAME, 1, f);
+    }
+    {   // test19 (version 2): the graphics thread's record of each game picture in those 2 seconds
+        u32 fh[3] = {0x43455246u /* "FREC" */, nrec, rsz};
+        fwrite(fh, sizeof fh, 1, f);
+        fwrite(recs, rsz, nrec, f);
     }
     fclose(f);
     msr_receipt("replay: saved replay_%03u.bin (%u frames, game pictures %u to %u) in %.1f s", g_rp_saved, g_rp_count,
