@@ -140,7 +140,9 @@ void port_menu_init(const char* settings_path) {
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
     g_set.desc_per_draw = 1;   // test11: shared bindings flicker (test10b), so Per draw is the default
-    g_set.state_every = 1;   // switch-test6 measured no gain from uploading state only on change: off by default
+    g_set.state_every = 0;   // 0.5.0: the settings played through test 22 (state on change, screens and
+    g_set.screens_vram = 1;  // copies through VRAM) are the defaults for a fresh install
+    g_set.copies = 1;
     g_set.pause_mode = 2;
     memcpy(g_set.bind, k_bind_default, sizeof g_set.bind);
     FILE* f = fopen(g_path, "r");

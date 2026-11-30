@@ -35,7 +35,7 @@ if [ "$1" = "link" ]; then
   UAMLIB=""
   if [ -f libuam.a ]; then UAMLIB="libuam.a"; fi
   aarch64-none-elf-gcc -specs=$DEVKITPRO/libnx/switch.specs $ARCH -Wl,--gc-sections -o nxout/albw-nx.elf nxrt/*.o nxobj/*.o $PACKOBJ $UAMLIB -L$DEVKITPRO/libnx/lib -ldeko3d -lnx -lm -lstdc++
-  nacptool --create "albw-nx" "FurryLilManChild" "0.0.1" nxout/albw-nx.nacp
+  nacptool --create "albw-nx" "FurryLilManChild" "0.5.0" nxout/albw-nx.nacp
   elf2nro nxout/albw-nx.elf nxout/albw-nx.nro --nacp=nxout/albw-nx.nacp --icon=/r/switch/res/icon.jpg
   ls -la nxout/albw-nx.nro
 fi
